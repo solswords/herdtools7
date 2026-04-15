@@ -53,4 +53,7 @@
    (run %{test} -e))))
 
 (cram
- (deps %{bin:aslref}))
+ (deps
+  %{bin:aslref}
+  %{bin:aslgraph7}
+  (source_tree %{workspace_root}/herd/libdir)))

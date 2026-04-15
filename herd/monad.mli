@@ -372,6 +372,7 @@ module type S =
     type evt_struct
     type output = VC.cnstrnts * evt_struct
 
+    val get_output_t : 'a t -> output list -> output list
     val get_output  : 'a code -> output list -> output list
 
     (* Force executed only once. *)
