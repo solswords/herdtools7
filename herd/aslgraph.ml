@@ -2,13 +2,17 @@ open Printf
 
 module AST = Asllib.AST
 
+type graph_mode = Raw | Projected
+
 type args = {
   mutable input : string option;
   mutable output : string option;
   mutable version : [ `ASLv0 | `ASLv1 ];
+  mutable mode : graph_mode;
 }
 
-let default_args () = { input = None; output = None; version = `ASLv1 }
+let default_args () =
+  { input = None; output = None; version = `ASLv1; mode = Raw }
 
 let parse_args () =
   let args = default_args () in
@@ -27,6 +31,14 @@ let parse_args () =
         ("-0", Arg.Unit (fun () -> args.version <- `ASLv0), " Parse input as ASLv0.");
         ("-1", Arg.Unit (fun () -> args.version <- `ASLv1), " Parse input as ASLv1 (default).");
         ("-o", Arg.String (fun s -> args.output <- Some s), "FILE Write dot output to FILE.");
+        ( "--mode",
+          Arg.Symbol
+            ( [ "raw"; "projected" ],
+              function
+              | "raw" -> args.mode <- Raw
+              | "projected" -> args.mode <- Projected
+              | _ -> assert false ),
+          "MODE Output mode: raw (default) or projected." );
       ]
   in
   let prog =
@@ -73,9 +85,14 @@ module Config = struct
   let debug = Debug_herd.none
   let fault_handling = Fault.Handling.default
   let mte_precision = Precision.default
+  let mte_store_only = false
   let variant = enabled_variant
   let endian = None
   let unroll = None
+  let speedcheck = Speed.False
+  let observed_finals_only = true
+  let check_filter = true
+  let maxphantom = None
 
   module PC = struct
     let debug = false
@@ -449,6 +466,12 @@ module GraphInterpreter =
 module PrettyPrinter = Pretty.Make (GraphSem)
 module TH = Test_herd.Make (GraphSem.A)
 
+type graph_output = {
+  constraints : string;
+  es : GraphSem.event_structure;
+  rfm : GraphSem.rfmap option;
+}
+
 let split_extension path =
   let ext = Filename.extension path in
   if ext = "" then (path, "")
@@ -460,6 +483,36 @@ let indexed_path path idx =
   let stem, ext = split_extension path in
   let ext = if ext = "" then ".dot" else ext in
   sprintf "%s.%d%s" stem idx ext
+
+let rec find_ancestor_with start relative =
+  let candidate = Filename.concat start relative in
+  if Sys.file_exists candidate then Some candidate
+  else
+    let parent = Filename.dirname start in
+    if String.equal parent start then None
+    else find_ancestor_with parent relative
+
+let make_libfind () =
+  let includes =
+    let from_env =
+      match Sys.getenv_opt "HERDLIB" with
+      | Some path when Sys.file_exists path -> [ path ]
+      | _ -> []
+    in
+    match find_ancestor_with (Sys.getcwd ()) "herd/libdir" with
+    | Some path -> path :: from_env
+    | None -> from_env
+  in
+  Opts.libfind includes false
+
+let parse_model fname =
+  let libfind = make_libfind () in
+  let module P = ParseModel.Make (struct
+    include LexUtils.Default
+    let libfind = libfind
+  end) in
+  let fname, model = P.find_parse fname in
+  Model.Generic (fname, model)
 
 let normalize_event_structure es =
   if not (List.is_empty es.GraphSem.E.procs) then es
@@ -476,8 +529,8 @@ let normalize_event_structure es =
     in
     { es with GraphSem.E.procs }
 
-let write_graph ~multi ~index ~path_opt ~test ~constraints ~es =
-  let es = normalize_event_structure es in
+let write_graph ~multi ~index ~path_opt ~test (graph : graph_output) =
+  let es = normalize_event_structure graph.es in
   let needs_close, chan =
     match path_opt with
     | None -> (false, stdout)
@@ -486,10 +539,157 @@ let write_graph ~multi ~index ~path_opt ~test ~constraints ~es =
   Fun.protect
     (fun () ->
       if multi then fprintf chan "/* execution %d */\n" index;
-      if constraints <> "" then
-        fprintf chan "/* constraints:\n%s\n*/\n" (String.trim constraints);
-      PrettyPrinter.dump_es chan test es)
+      if graph.constraints <> "" then
+        fprintf chan "/* constraints:\n%s\n*/\n" (String.trim graph.constraints);
+      if GraphSem.E.EventSet.is_empty es.GraphSem.E.events then
+        fprintf chan "digraph G {\n}\n"
+      else
+        match graph.rfm with
+        | None -> PrettyPrinter.dump_es chan test es
+        | Some rfm -> PrettyPrinter.dump_es_rfm chan test es rfm)
     ~finally:(fun () -> if needs_close then close_out chan)
+
+module GraphMemConfig = struct
+  include Config
+  let byte = MachSize.Byte
+  let dirty = None
+  let initwrites = false
+end
+
+module GraphMem = Mem.Make (GraphMemConfig) (GraphSem)
+
+let filter_event_map keep m =
+  GraphSem.E.EventMap.fold
+    (fun event value acc ->
+      if keep event then GraphSem.E.EventMap.add event value acc else acc)
+    m GraphSem.E.EventMap.empty
+
+let filter_event_structure keep es =
+  let filter_set = GraphSem.E.EventSet.filter keep
+  and filter_rel = GraphSem.E.EventRel.restrict_domains keep keep in
+  let filter_set_opt = Option.map filter_set in
+  let filter_aligned =
+    List.filter_map (fun (event, events) ->
+      if keep event then Some (event, filter_set events) else None)
+  in
+  {
+    GraphSem.E.procs =
+      List.filter
+        (fun proc ->
+          GraphSem.E.EventSet.exists
+            (fun event ->
+              match GraphSem.E.proc_of event with
+              | Some event_proc -> Proc.equal proc event_proc
+              | None -> false)
+            es.GraphSem.E.events)
+        es.GraphSem.E.procs;
+    events = filter_set es.GraphSem.E.events;
+    speculated = filter_set es.GraphSem.E.speculated;
+    po =
+      (let roots, rel = es.GraphSem.E.po in
+       (filter_set roots, filter_rel rel));
+    partial_po = GraphSem.E.EventTransRel.empty;
+    intra_causality_data = filter_rel es.GraphSem.E.intra_causality_data;
+    intra_causality_control = filter_rel es.GraphSem.E.intra_causality_control;
+    intra_causality_order = filter_rel es.GraphSem.E.intra_causality_order;
+    control = filter_rel es.GraphSem.E.control;
+    ports = filter_event_map keep es.GraphSem.E.ports;
+    success_ports = filter_set es.GraphSem.E.success_ports;
+    input = filter_set_opt es.GraphSem.E.input;
+    data_input = filter_set_opt es.GraphSem.E.data_input;
+    output = filter_set_opt es.GraphSem.E.output;
+    ctrl_output = filter_set_opt es.GraphSem.E.ctrl_output;
+    sca =
+      GraphSem.E.EventSetSet.filter
+        (fun events -> not (GraphSem.E.EventSet.is_empty (filter_set events)))
+        es.GraphSem.E.sca;
+    mem_accesses = filter_set es.GraphSem.E.mem_accesses;
+    aligned = filter_aligned es.GraphSem.E.aligned;
+  }
+
+let assoc_rel name rels =
+  match List.assoc_opt name rels with
+  | Some rel -> rel
+  | None -> GraphSem.E.EventRel.empty
+
+let filter_rfm keep (rfm : GraphSem.rfmap) =
+  GraphSem.RFMap.fold
+    (fun wt rf acc ->
+      let keep_wt =
+        match wt with
+        | GraphSem.Load event -> keep event
+        | GraphSem.Final _ -> true
+      and keep_rf =
+        match rf with
+        | GraphSem.Store event -> keep event
+        | GraphSem.Init -> true
+      in
+      if keep_wt && keep_rf then GraphSem.RFMap.add wt rf acc else acc)
+    rfm GraphSem.RFMap.empty
+
+let project_output test (cs, es) =
+  match GraphMem.solve_regs test es cs with
+  | None -> None
+  | Some (es, rfm, cs) ->
+      let model = parse_model "asl.cat" in
+      let module MemConfig = struct
+        include Config
+        let model = model
+        let bell_model_info = None
+        let debug = Config.debug.Debug_herd.barrier
+        let debug_files = Config.debug.Debug_herd.files
+        let profile = Config.debug.Debug_herd.profile_cat
+        let showsome = true
+        let skipchecks = StringSet.empty
+        let strictskip = true
+        let through = Model.ThroughAll
+        let cycles = StringSet.empty
+        let dirty = None
+        let libfind = make_libfind ()
+      end in
+      let module GraphCat = MemCat.Make (MemConfig) (GraphSem) in
+      let partial_po =
+        GraphSem.E.EventTransRel.to_implicitely_transitive_rel
+          es.GraphSem.E.partial_po
+      in
+      let conc = GraphSem.{ conc_zero with str = es; rfmap = rfm; partial_po } in
+      let kfail _ = None
+      and ksuccess conc _fs (out_sets, out_show) _flags _acc =
+        let out_sets = Lazy.force out_sets
+        and out_show = Lazy.force out_show in
+        let shown =
+          match StringMap.find_opt "AArch64" out_sets with
+          | Some events -> events
+          | None -> GraphSem.E.EventSet.empty
+        in
+        let keep event = GraphSem.E.EventSet.mem event shown in
+        let projected_es =
+          filter_event_structure keep conc.GraphSem.str
+        in
+        let projected_es =
+          {
+            projected_es with
+            GraphSem.E.intra_causality_data =
+              assoc_rel "aarch64_iico_data" out_show;
+            intra_causality_control = assoc_rel "aarch64_iico_ctrl" out_show;
+            intra_causality_order = assoc_rel "aarch64_iico_order" out_show;
+          }
+        in
+        Some
+          {
+            constraints = GraphSem.M.VC.pp_cnstrnts cs;
+            es = projected_es;
+            rfm = Some (filter_rfm keep conc.GraphSem.rfmap);
+          }
+      in
+      GraphCat.check_event_structure test conc kfail ksuccess None
+
+let raw_output (cs, es) =
+  {
+    constraints = GraphSem.M.VC.pp_cnstrnts cs;
+    es;
+    rfm = None;
+  }
 
 let main () =
   let args = parse_args () in
@@ -532,12 +732,15 @@ let main () =
     GraphSem.M.get_output_t (GraphInterpreter.run_typed static_env main_name ast) []
     |> List.rev
   in
+  let outputs =
+    match args.mode with
+    | Raw -> List.map raw_output outputs
+    | Projected -> List.filter_map (project_output test) outputs
+  in
   match outputs with
   | [] -> raise (Misc.Fatal "No event structure was produced.")
-  | [ (cs, es) ] ->
-      let constraints = GraphSem.M.VC.pp_cnstrnts cs in
-      write_graph ~multi:false ~index:0 ~path_opt:args.output ~test
-        ~constraints ~es
+  | [ output ] ->
+      write_graph ~multi:false ~index:0 ~path_opt:args.output ~test output
   | outputs ->
       let paths =
         match args.output with
@@ -546,10 +749,8 @@ let main () =
             List.mapi (fun i _ -> sprintf "%s.%d.dot" basename i) outputs
       in
       List.iteri
-        (fun index ((cs, es), path) ->
-          let constraints = GraphSem.M.VC.pp_cnstrnts cs in
-          write_graph ~multi:true ~index ~path_opt:(Some path) ~test
-            ~constraints ~es;
+        (fun index (output, path) ->
+          write_graph ~multi:true ~index ~path_opt:(Some path) ~test output;
           eprintf "wrote %s\n%!" path)
         (List.combine outputs paths)
 
