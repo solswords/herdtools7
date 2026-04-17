@@ -5,25 +5,19 @@ module AST = Asllib.AST
 type graph_mode = Raw | Projected
 
 type args = {
-  mutable input : string option;
+  mutable inputs : string list;
   mutable output : string option;
   mutable version : [ `ASLv0 | `ASLv1 ];
   mutable mode : graph_mode;
 }
 
 let default_args () =
-  { input = None; output = None; version = `ASLv1; mode = Raw }
+  { inputs = []; output = None; version = `ASLv1; mode = Raw }
 
 let parse_args () =
   let args = default_args () in
   let set_input file =
-    match args.input with
-    | None -> args.input <- Some file
-    | Some _ ->
-        raise
-          (Arg.Bad
-             "Only one input file is supported. Concatenate or patch files \
-              before invoking aslgraph7.")
+    args.inputs <- file :: args.inputs
   in
   let speclist =
     Arg.align
@@ -52,11 +46,17 @@ let parse_args () =
       prog
   in
   Arg.parse speclist set_input usage;
-  match args.input with
-  | Some input ->
-      if Sys.file_exists input then args
-      else raise (Arg.Bad (sprintf "Input file %S does not exist." input))
-  | None -> raise (Arg.Bad "No input file supplied.")
+  let inputs = List.rev args.inputs in
+  if List.is_empty inputs then raise (Arg.Bad "No input file supplied.")
+  else
+    let () =
+      List.iter
+        (fun input ->
+          if not (Sys.file_exists input) then
+            raise (Arg.Bad (sprintf "Input file %S does not exist." input)))
+        inputs
+    in
+    { args with inputs }
 
 let parser_config = Asllib.Builder.{ v0_use_split_chunks = true }
 
@@ -66,6 +66,80 @@ let parse_ast (version : Asllib.Builder.version_selector) file =
   with
   | Ok ast -> ast
   | Error err -> raise (Misc.Fatal (Asllib.Error.error_to_string err))
+
+let parse_asts version files =
+  List.fold_right
+    (fun file ast -> List.rev_append (parse_ast version file) ast)
+    files []
+
+let primitive_support_asl =
+  {|
+type MBReqDomain of enumeration {
+  MBReqDomain_Nonshareable,
+  MBReqDomain_InnerShareable,
+  MBReqDomain_OuterShareable,
+  MBReqDomain_FullSystem
+};
+
+type MBReqTypes of enumeration {
+  MBReqTypes_Reads,
+  MBReqTypes_Writes,
+  MBReqTypes_All
+};
+
+type EventAccess of enumeration {
+  REG,
+  VIR,
+  PHY,
+  PTE,
+  TLB,
+  TAG,
+  PHY_PTE
+};
+
+type Fault of enumeration {
+  Fault_None,
+  Fault_AccessFlag,
+  Fault_Translation,
+  Fault_Permission,
+  Fault_Exclusive
+};
+
+type MemAtomicOp of enumeration {
+  MemAtomicOp_ADD,
+  MemAtomicOp_BIC,
+  MemAtomicOp_EOR,
+  MemAtomicOp_ORR,
+  MemAtomicOp_SMAX,
+  MemAtomicOp_SMIN,
+  MemAtomicOp_UMAX,
+  MemAtomicOp_UMIN,
+  MemAtomicOp_SWP,
+  MemAtomicOp_CAS
+};
+
+type AccessDescriptor of record {
+  read: boolean,
+  relsc: boolean,
+  acqsc: boolean,
+  acqpc: boolean,
+  atomicop: boolean,
+  exclusive: boolean,
+  Rs: integer,
+  Rt: integer,
+  Rs2: integer,
+  Rt2: integer,
+  modop: MemAtomicOp
+};
+|}
+
+let primitive_support_ast = function
+  | `ASLv0 ->
+      Asllib.Builder.from_string `ASLv0 ~filename:"aslgraph-primitives.asl"
+        ~ast_string:primitive_support_asl
+  | `ASLv1 | `Any ->
+      Asllib.Builder.from_string `ASLv1 ~filename:"aslgraph-primitives.asl"
+        ~ast_string:primitive_support_asl
 
 let enabled_variant = function Variant.ASL | Variant.Deps -> true | _ -> false
 
@@ -195,8 +269,12 @@ module GraphBackend = struct
   let return = M.unitT
 
   let aneutral = AArch64Annot.N
+  let aatomic = AArch64Annot.X
   let aexp = AArch64Explicit.Exp
-  let areg_std = (aneutral, aexp, Access.REG)
+  let areg = Access.REG
+  let avir = Access.VIR
+  let apte = Access.PTE
+  let areg_std = (aneutral, aexp, areg)
 
   let debug_value = V.pp_v
   let is_undetermined = function V.Var _ -> true | V.Val _ -> false
@@ -240,6 +318,21 @@ module GraphBackend = struct
   let v_as_int = function
     | V.Val (Constant.Concrete i) -> V.Cst.Scalar.to_int i
     | v -> Warn.fatal "Cannot concretise symbolic value %s as an int" (V.pp_v v)
+
+  let cst_as_int cst = v_as_int (V.Val cst)
+  let cst_as_label cst = v_to_label (V.Val cst)
+
+  let v_as_record = function
+    | V.Val (Constant.ConcreteRecord map) -> map
+    | v ->
+        Warn.fatal "Cannot concretise symbolic value %s as a record"
+          (V.pp_v v)
+
+  let cst_as_bool = function
+    | Constant.Concrete (ASLScalar.S_Bool b) -> b
+    | c ->
+        Warn.fatal "Cannot concretise symbolic value %s as a boolean"
+          (V.pp_v (V.Val c))
 
   let logor v1 v2 =
     match (v1, v2) with
@@ -353,6 +446,11 @@ module GraphBackend = struct
     | _ -> false
 
   let tr_regval = M.op1 (Op.ArchOp1 ASLOp.ToIntU)
+  let to_bv sz = M.op1 (Op.ArchOp1 (ASLOp.ToBV (MachSize.nbits sz)))
+  let to_int_unsigned = M.op1 (Op.ArchOp1 ASLOp.ToIntU)
+  let to_int_signed = M.op1 (Op.ArchOp1 ASLOp.ToIntS)
+  let to_aarch64_val = M.op1 (Op.ArchOp1 ASLOp.ToAArch64)
+  let from_aarch64_val = M.op1 (Op.ArchOp1 ASLOp.FromAArch64)
 
   let current_ii : A.inst_instance_id ref =
     ref
@@ -369,12 +467,20 @@ module GraphBackend = struct
         in_handler = false;
       }
 
+  let current_poi : A.program_order_index ref = ref 0
+
+  let use_current_ii () =
+    let ii = !current_ii in
+    let program_order_index = !current_poi in
+    let () = current_poi := A.next_po_index program_order_index in
+    { ii with A.program_order_index }
+
   let mk_std_access iiid dir loc v =
     let action = Act.Access (dir, loc, v, MachSize.Quad, areg_std) in
     M.mk_singleton_es action iiid
 
   let on_access_identifier dir x scope v =
-    let iiid = !current_ii in
+    let iiid = use_current_ii () in
     let loc = loc_of_scoped_id iiid x scope in
     let m = mk_std_access iiid dir loc in
     if is_aarch64_reg loc then tr_regval v >>= m else m v
@@ -446,6 +552,7 @@ module GraphBackend = struct
   let prod_par = M.( >>| )
   let appl_data m f = m >>= fun v -> return (f v)
   let debugT = M.debugT
+  let vbool b = V.Val (Constant.Concrete (ASLScalar.S_Bool b))
   let choice = function
     | m1 ->
         fun m2 m3 ->
@@ -454,10 +561,308 @@ module GraphBackend = struct
               if b then m2 else m3
           | b -> M.choiceT b m2 m3
   let delay m k = M.delay_kont "ASL" m k
-  let cutoffT msg v = M.cutoffT msg !current_ii v
-  let commit msg = M.mk_singleton_es (Act.Branching msg) !current_ii
+  let cutoffT msg v = M.cutoffT msg (use_current_ii ()) v
+  let commit msg = M.mk_singleton_es (Act.Branching msg) (use_current_ii ())
   let fail = M.failT
-  let primitives = []
+
+  let datasize_to_machsize v =
+    match v_as_int v with
+    | 8 -> MachSize.Byte
+    | 16 -> MachSize.Short
+    | 32 -> MachSize.Word
+    | 64 -> MachSize.Quad
+    | 128 -> MachSize.S128
+    | _ ->
+        Warn.fatal "Cannot access a register or memory with size %s" (V.pp_v v)
+
+  let access_field v f map =
+    try StringMap.find f map
+    with Not_found -> Warn.fatal "Record %s has no %s field" (V.pp_v v) f
+
+  let access_bool_field v f map = access_field v f map |> cst_as_bool
+  let access_integer_field v f map = access_field v f map |> cst_as_int
+
+  type caller = Write | Read | Fault
+
+  let accdesc_to_annot caller accdesc =
+    let open AArch64Annot in
+    let map = v_as_record accdesc in
+    let is_release = access_bool_field accdesc "relsc" map
+    and is_acquiresc = access_bool_field accdesc "acqsc" map
+    and is_acquirepc = access_bool_field accdesc "acqpc" map
+    and is_atomic = access_bool_field accdesc "atomicop" map
+    and is_exclusive = access_bool_field accdesc "exclusive" map in
+    let is_read =
+      match caller with
+      | Write -> false
+      | Read -> true
+      | Fault -> access_bool_field accdesc "read" map
+    in
+    let is_ax x n = if is_atomic || is_exclusive then x else n in
+    let is_noret =
+      if not is_atomic then false
+      else
+        let rs = access_integer_field accdesc "Rs" map
+        and rt = access_integer_field accdesc "Rt" map
+        and rs2 = access_integer_field accdesc "Rs2" map
+        and rt2 = access_integer_field accdesc "Rt2" map
+        and modop = access_field accdesc "modop" map |> cst_as_label in
+        let destreg, destreg2 =
+          match modop with
+          | "MemAtomicOp_ADD" | "MemAtomicOp_BIC" | "MemAtomicOp_EOR"
+          | "MemAtomicOp_ORR" | "MemAtomicOp_SMAX" | "MemAtomicOp_SMIN"
+          | "MemAtomicOp_UMAX" | "MemAtomicOp_UMIN" | "MemAtomicOp_SWP" ->
+              (rt, rt2)
+          | "MemAtomicOp_CAS" -> (rs, rs2)
+          | _ -> assert false
+        in
+        match (destreg, destreg2) with
+        | 31, 31 | 31, -1 | -1, 31 -> true
+        | _ -> false
+    in
+    if (not is_read) && is_release then is_ax XL L
+    else if is_noret then NoRet
+    else if is_read && is_acquiresc then is_ax XA A
+    else if is_read && is_acquirepc then is_ax XQ Q
+    else is_ax X N
+
+  let access_to_access acc =
+    let open Access in
+    match v_to_label acc with
+    | "REG" -> REG
+    | "VIR" -> VIR
+    | "PHY" -> PHY
+    | "PTE" -> PTE
+    | "TLB" -> TLB
+    | "TAG" -> TAG
+    | "PHY_PTE" -> PHY_PTE
+    | s -> Warn.fatal "Bad access code from ASL: %s" s
+
+  let create_barrier b ii = M.mk_singleton_es (Act.Barrier b) ii
+
+  let write_loc sz loc v a e acc ii =
+    let mk_action loc' = Act.Access (Dir.W, loc', v, sz, (a, e, acc)) in
+    M.write_loc mk_action loc ii
+
+  let read_loc sz loc a e acc ii =
+    let mk_action loc' v' = Act.Access (Dir.R, loc', v', sz, (a, e, acc)) in
+    M.read_loc Port.No mk_action loc ii >>= to_bv sz
+
+  let check_prop ~prop = prop >>= M.assign (vbool true)
+
+  let check_eq ~n:_ ~d1 ~d2 =
+    let* d1 = d1 and* d2 = d2 in
+    M.assign d1 d2
+
+  let virtual_to_loc_reg =
+    let tgprs = Array.of_list AArch64Base.gprs in
+    fun rv ii ->
+      let i = v_as_int rv in
+      if i >= Array.length tgprs || i < 0 then
+        Warn.fatal "Invalid register number: %d" i
+      else
+        let arch_reg = AArch64Base.Ireg tgprs.(i) in
+        A.Location_reg (ii.A.proc, ASLBase.ArchReg arch_reg)
+
+  let primitive_isb () = create_barrier AArch64Base.ISB (use_current_ii ())
+
+  let dom_of_label =
+    let open AArch64Base in
+    function
+    | "MBReqDomain_Nonshareable" -> NSH
+    | "MBReqDomain_InnerShareable" -> ISH
+    | "MBReqDomain_OuterShareable" -> OSH
+    | "MBReqDomain_FullSystem" -> SY
+    | _ -> assert false
+
+  let btyp_of_label =
+    let open AArch64Base in
+    function
+    | "MBReqTypes_Reads" -> LD
+    | "MBReqTypes_Writes" -> ST
+    | "MBReqTypes_All" -> FULL
+    | _ -> assert false
+
+  let primitive_db constr ~d:dom_m ~t:btyp_m =
+    let* dom_v = dom_m and* btyp_v = btyp_m in
+    let dom = dom_v |> v_to_label |> dom_of_label
+    and btyp = btyp_v |> v_to_label |> btyp_of_label in
+    create_barrier (constr (dom, btyp)) (use_current_ii ())
+
+  let primitive_dmb = primitive_db (fun (d, t) -> AArch64Base.DMB (d, t))
+  let primitive_dsb = primitive_db (fun (d, t) -> AArch64Base.DSB (d, t))
+
+  let do_read_memory ii addr_m datasize_m an aexp acc =
+    let* addr = M.as_addr_port addr_m and* datasize = datasize_m in
+    let sz = datasize_to_machsize datasize in
+    read_loc sz (A.Location_global addr) an aexp acc ii
+
+  let do_write_memory ii addr_m datasize_m value_m an aexp acc =
+    let* addr = M.as_addr_port addr_m
+    and* datasize = datasize_m
+    and* value = value_m >>= to_aarch64_val in
+    let sz = datasize_to_machsize datasize in
+    write_loc sz (A.Location_global addr) value an aexp acc ii
+
+  let read_register ~reg:r_m =
+    let* rval = r_m in
+    let ii = use_current_ii () in
+    let loc = virtual_to_loc_reg rval ii in
+    read_loc MachSize.Quad loc aneutral aexp areg ii >>= from_aarch64_val
+
+  let write_register ~reg:r_m ~data:v_m =
+    let* v = v_m >>= to_aarch64_val and* r = r_m in
+    let ii = use_current_ii () in
+    let loc = virtual_to_loc_reg r ii in
+    write_loc MachSize.Quad loc v aneutral aexp areg ii
+
+  let read_memory ~n ~addr =
+    let ii = use_current_ii () in
+    do_read_memory ii addr n aneutral aexp avir
+
+  let read_pte ~n ~addr =
+    let ii = use_current_ii () in
+    let* _ = n in
+    do_read_memory ii addr (M.unitT (V.intToV 64))
+      aneutral (AArch64Explicit.NExp AArch64Explicit.Other) apte
+
+  let read_memory_gen ~n ~addr ~accdesc ~access =
+    let ii = use_current_ii () in
+    let* accdesc = accdesc and* access = access in
+    do_read_memory ii addr n (accdesc_to_annot Read accdesc)
+      aexp (access_to_access access)
+
+  let as_bool b_m =
+    let* b = b_m in
+    let b = Option.bind (V.as_scalar b) ASLScalar.as_bool in
+    M.unitT (Misc.as_some b)
+
+  let pte_nexp_nat proc is_write =
+    let open DirtyBit in
+    let open AArch64Explicit in
+    let d = soft in
+    NExp
+      (if is_write then
+         if d.hd proc then AFDB
+         else if d.ha proc then AF
+         else Other
+       else if d.ha proc then AF
+       else Other)
+
+  let size_m_64 = M.unitT (V.intToV 64)
+
+  let read_pte_again ~n:_ ~addr ~is_write =
+    let proc = (!current_ii).A.proc in
+    let* is_write = as_bool is_write in
+    let ii = use_current_ii () in
+    let nexp_nat = pte_nexp_nat proc is_write in
+    do_read_memory ii addr size_m_64 aatomic nexp_nat apte
+
+  let write_pte ~n:_ ~addr ~data ~is_write =
+    let proc = (!current_ii).A.proc in
+    let* is_write = as_bool is_write in
+    let ii = use_current_ii () in
+    let nexp_nat = pte_nexp_nat proc is_write in
+    do_write_memory ii addr size_m_64 data aatomic nexp_nat apte
+
+  let write_memory ~n ~addr ~data =
+    let ii = use_current_ii () in
+    do_write_memory ii addr n data aneutral aexp avir
+
+  let write_memory_gen ~n ~addr ~data ~accdesc ~access =
+    let ii = use_current_ii () in
+    let* accdesc = accdesc and* access = access in
+    do_write_memory ii addr n data (accdesc_to_annot Write accdesc)
+      aexp (access_to_access access)
+
+  let data_abort_fault ~addr ~write ~statuscode ~accdesc =
+    let* loc = addr
+    and* write = write
+    and* statuscode = statuscode
+    and* accessdesc = accdesc in
+    let d =
+      match Option.bind (V.as_scalar write) ASLScalar.as_bool with
+      | Some true -> Dir.W
+      | Some false -> Dir.R
+      | None ->
+          Warn.fatal "data_abort boolean expected, found %s" (V.pp true write)
+    and ft =
+      let open FaultType.AArch64 in
+      match Option.bind (V.as_scalar statuscode) ASLScalar.as_label with
+      | Some "Fault_AccessFlag" -> MMU AccessFlag
+      | Some "Fault_Translation" -> MMU Translation
+      | Some "Fault_Permission" -> MMU Permission
+      | Some "Fault_Exclusive" -> MMU Exclusive
+      | _ ->
+          Warn.warn_always
+            "data_abort, fault expected, found %s\n"
+            (V.pp_v statuscode);
+          assert false
+    and loc = A.Location_global loc in
+    let ii = use_current_ii () in
+    let a = accdesc_to_annot Fault accessdesc in
+    M.mk_singleton_es (Act.Fault (ii, loc, d, a, ft)) ii
+
+  let get_ha_or_hd get () =
+    let dirty = DirtyBit.soft in
+    let h = get dirty (!current_ii).A.proc in
+    V.Val (Constant.Concrete (ASLScalar.bv_of_bool h)) |> M.unitT
+
+  let get_ha = get_ha_or_hd (fun d p -> d.DirtyBit.ha p || d.DirtyBit.hd p)
+  let get_hd = get_ha_or_hd (fun d -> d.DirtyBit.hd)
+
+  module RawPrimitives = struct
+    type v = V.v
+    type 'a m = 'a M.t
+    type ii = unit
+
+    let return = return
+    let bind = ( >>= )
+
+    let arity_error s ~expected ~actual =
+      Warn.fatal "Arity error for function %s: expected %d and received %d."
+        s expected actual
+
+    let u_int _ ~n:_ ~x = x >>= to_int_unsigned
+    let s_int _ ~n:_ ~x = x >>= to_int_signed
+    let is_virtual _ ~addr = addr >>= M.op1 Op.IsVirtual
+    let compute_pte_primitive _ ~addr = addr >>= M.op1 Op.PTELoc
+    let get_oa_primitive _ ~n:_ ~addr = addr >>= M.op1 (Op.ArchOp1 ASLOp.OA)
+    let offset_primitive _ ~addr = addr >>= M.op1 Op.Offset
+
+    let primitive_isb _ = primitive_isb
+    let primitive_dmb _ = primitive_dmb
+    let primitive_dsb _ = primitive_dsb
+    let read_register _ = read_register
+    let write_register _ = write_register
+    let read_memory _ = read_memory
+    let read_memory_gen _ = read_memory_gen
+    let write_memory _ = write_memory
+    let write_memory_gen _ = write_memory_gen
+    let read_pte_primitive _ = read_pte
+    let data_abort_primitive _ = data_abort_fault
+    let get_ha_primitive _ = get_ha
+    let get_hd_primitive _ = get_hd
+    let read_pte_again_primitive _ = read_pte_again
+    let write_pte_primitive _ = write_pte
+    let check_prop _ = check_prop
+    let check_eq _ = check_eq
+  end
+
+  module PrimitiveImpl = ASLSemPrimitives.Make (RawPrimitives)
+
+  let primitive_specs =
+    let signatures =
+      Asllib.Builder.from_string `ASLv1 ~filename:"primitives.asl"
+        ~ast_string:ASLSemPrimitivesSig.primitives_signatures
+    in
+    Asllib.ASTUtils.plug_primitives signatures PrimitiveImpl.primitives
+
+  let primitives =
+    List.map
+      (fun (func, f) ->
+        (func, fun params args -> f () params args))
+      primitive_specs
 end
 
 module GraphInterpreter =
@@ -528,6 +933,19 @@ let normalize_event_structure es =
       |> List.sort Proc.compare
     in
     { es with GraphSem.E.procs }
+
+let materialize_po es =
+  let po =
+    GraphSem.E.EventRel.of_pred es.GraphSem.E.events es.GraphSem.E.events
+      GraphSem.E.po_strict
+  in
+  let roots =
+    GraphSem.E.EventSet.filter
+      (fun event ->
+        GraphSem.E.EventSet.is_empty (GraphSem.E.EventRel.preds po event))
+      es.GraphSem.E.events
+  in
+  { es with GraphSem.E.po = (roots, po) }
 
 let write_graph ~multi ~index ~path_opt ~test (graph : graph_output) =
   let es = normalize_event_structure graph.es in
@@ -627,7 +1045,32 @@ let filter_rfm keep (rfm : GraphSem.rfmap) =
       if keep_wt && keep_rf then GraphSem.RFMap.add wt rf acc else acc)
     rfm GraphSem.RFMap.empty
 
+let rf_reg_rel (rfm : GraphSem.rfmap) =
+  GraphSem.RFMap.fold
+    (fun wt rf acc ->
+      match (wt, rf) with
+      | GraphSem.Load er, GraphSem.Store ew
+        when GraphSem.E.is_reg_any er ->
+          GraphSem.E.EventRel.add (ew, er) acc
+      | _ -> acc)
+    rfm GraphSem.E.EventRel.empty
+
+let projected_data_fallback keep es rfm =
+  let keep_src event =
+    keep event
+    && not
+         (GraphSem.E.is_bcc event || GraphSem.E.is_pred event
+         || GraphSem.E.is_commit event)
+  in
+  let rf_reg = rf_reg_rel rfm in
+  let data =
+    GraphSem.E.EventRel.union es.GraphSem.E.intra_causality_data rf_reg
+    |> GraphSem.E.EventRel.transitive_closure
+  in
+  GraphSem.E.EventRel.restrict_domains keep_src keep data
+
 let project_output test (cs, es) =
+  let es = materialize_po es in
   match GraphMem.solve_regs test es cs with
   | None -> None
   | Some (es, rfm, cs) ->
@@ -652,7 +1095,8 @@ let project_output test (cs, es) =
         GraphSem.E.EventTransRel.to_implicitely_transitive_rel
           es.GraphSem.E.partial_po
       in
-      let conc = GraphSem.{ conc_zero with str = es; rfmap = rfm; partial_po } in
+      let _, po = es.GraphSem.E.po in
+      let conc = GraphSem.{ conc_zero with str = es; rfmap = rfm; po; partial_po } in
       let kfail _ = None
       and ksuccess conc _fs (out_sets, out_show) _flags _acc =
         let out_sets = Lazy.force out_sets
@@ -670,7 +1114,10 @@ let project_output test (cs, es) =
           {
             projected_es with
             GraphSem.E.intra_causality_data =
-              assoc_rel "aarch64_iico_data" out_show;
+              GraphSem.E.EventRel.union
+                (assoc_rel "aarch64_iico_data" out_show)
+                (projected_data_fallback keep conc.GraphSem.str
+                   conc.GraphSem.rfmap);
             intra_causality_control = assoc_rel "aarch64_iico_ctrl" out_show;
             intra_causality_order = assoc_rel "aarch64_iico_order" out_show;
           }
@@ -687,17 +1134,22 @@ let project_output test (cs, es) =
 let raw_output (cs, es) =
   {
     constraints = GraphSem.M.VC.pp_cnstrnts cs;
-    es;
+    es = materialize_po es;
     rfm = None;
   }
 
 let main () =
   let args = parse_args () in
-  let input = Option.get args.input in
+  let input = List.hd args.inputs in
   let version : Asllib.Builder.version_selector =
     match args.version with `ASLv0 -> `ASLv0 | `ASLv1 -> `ASLv1
   in
-  let ast = parse_ast version input |> Asllib.Builder.with_stdlib in
+  let ast =
+    parse_asts version args.inputs
+    |> fun ast -> primitive_support_ast version @ ast
+    |> Asllib.Builder.with_stdlib
+    |> Asllib.Builder.with_primitives GraphBackend.primitive_specs
+  in
   let ast, static_env = TypeCheck.type_check_ast ast in
   let main_name = TypeCheck.find_main static_env in
   let basename = Misc.filebase (Filename.basename input) in
@@ -728,6 +1180,7 @@ let main () =
     }
   in
   GraphBackend.current_ii := ii;
+  GraphBackend.current_poi := ii.GraphSem.A.program_order_index;
   let outputs =
     GraphSem.M.get_output_t (GraphInterpreter.run_typed static_env main_name ast) []
     |> List.rev
