@@ -1093,7 +1093,47 @@
                             (x ,(acl2::hq alist1))
                             (y ,(acl2::hq alist2))))
                      :in-theory (enable val-imap-lookup-of-val-imap-put-pairs))))
-               `(:use ((:instance acl2::mark-clause-is-true (x 'should-all-be-equal)))))))))
+               `(:use ((:instance acl2::mark-clause-is-true (x 'should-all-be-equal))))))))
+
+  (fgl::def-fgl-rewrite equal-of-val-imap-put-pairs-and-base
+    (implies (val-imap-p base)
+             (equal (equal (val-imap-put-pairs pairs1 base) base)
+                    (b* ((keys1 (filter-imap-keys (mergesort (acl2::alist-keys pairs1)) base)))
+                      (pairs-equiv-to-imap-on-keys keys1 pairs1 base))))
+    :hints ((acl2::use-termhint
+             (b* ((alist1 (val-imap-put-pairs pairs1 base))
+                  (keys1 (filter-imap-keys (mergesort (acl2::alist-keys pairs1)) base))
+                  (equiv (pairs-equiv-to-imap-on-keys keys1 pairs1 base))
+                  ((unless equiv)
+                   (b* ((badguy (pairs-equiv-to-imap-on-keys-badguy keys1 pairs1 base))
+                        ((when (equal (val-imap-lookup badguy alist1)
+                                      (val-imap-lookup badguy base)))
+                         `(:use ((:instance acl2::mark-clause-is-true (x 'badguy-lookups-same))
+                                 (:instance val-imap-lookup-of-val-imap-put-pairs
+                                  (k ,(acl2::hq badguy)) (pairs pairs1) (x base))
+                                 (:instance val-imap-has-key-of-val-imap-put-pairs
+                                  (k ,(acl2::hq badguy)) (pairs pairs1) (x base))
+                                 (:instance pairs-equiv-to-imap-on-keys-when-badguy
+                                  (keys ,(acl2::hq keys1)) (alist pairs1) (imap base)))
+                           :in-theory (disable val-imap-lookup-of-val-imap-put-pairs
+                                               val-imap-has-key-of-val-imap-put-pairs))))
+                     `(:use ((:instance acl2::mark-clause-is-true (x 'only1-badguy-lookups-diff))))))
+                  (badguy (identifier-fix (omap::diff-key alist1 base)))
+                  ((when (hons-assoc-equal badguy pairs1))
+                   `(:use ((:instance acl2::mark-clause-is-true (x 'badguy-in-pairs1))
+                           (:instance val-imap-lookup-diff-key-when-unequal
+                            (x ,(acl2::hq alist1))
+                            (y ,(acl2::hq base)))
+                           (:instance pairs-equiv-to-imap-on-keys-implies
+                            (key ,(acl2::hq badguy))
+                            (keys ,(acl2::hq keys1))
+                            (alist pairs1) (imap base)))
+                     :in-theory (enable val-imap-lookup-of-val-imap-put-pairs))))
+               `(:use ((:instance acl2::mark-clause-is-true (x 'badguy-not-in-pairs1))
+                       (:instance val-imap-lookup-diff-key-when-unequal
+                        (x ,(acl2::hq alist1))
+                        (y ,(acl2::hq base))))
+                 :in-theory (enable val-imap-lookup-of-val-imap-put-pairs)))))))
 
 
 ;; (fgl::def-fgl-branch-merge val-imap-lookup-merge

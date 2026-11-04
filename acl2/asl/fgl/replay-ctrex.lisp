@@ -228,6 +228,27 @@
 
 
 
+(defun replace-big-numbers (x)
+  (if (atom x)
+      (cond ((integerp x) (if (< 100 (integer-length x))
+                              (if (< x 0) '<big-neg-integer> '<big-integer>)
+                            x))
+            ((rationalp x) (if (or (< 100 (integer-length (numerator x)))
+                                   (< 100 (integer-length (denominator x))))
+                               (if (< x 0) '<big-neg-rational> '<big-rational>)
+                             x))
+            ((acl2-numberp x) (if (or (< 100 (integer-length (numerator (realpart x))))
+                                      (< 100 (integer-length (denominator (realpart x))))
+                                      (< 100 (integer-length (numerator (imagpart x))))
+                                      (< 100 (integer-length (denominator (imagpart x)))))
+                                  '<big-number> x))
+            (t x))
+    (cons (replace-big-numbers (car x))
+          (replace-big-numbers (cdr x)))))
+                   
+    
+
+
 (fgl::def-fgl-rewrite eval_subprogram-*t-print-reference-ctrex
   (implies (and (fgl::bind-fn-annotation annot 'eval_subprogram-*t-fn)
                 ;; make sure this call hasn't already been printed
@@ -260,7 +281,9 @@
                                        (match-tree-rewrite$
                                         (list params args) (sort-rules (@ :ctrex-rewrites) nil)))))
                          (fgl::syntax-interp (cw! "~t0~x1> eval_subprogram-*t ~x2 ~@3 ~x4 (~@5)~%"
-                                                  (1+ index) index fn args-msg args-gen
+                                                  (1+ index) index fn
+                                                  (replace-big-numbers args-msg)
+                                                  (replace-big-numbers args-gen)
                                                   (fgl::g-concrete->val pos-msg))))))
                      (b* ((res (fgl::annotate `(:printed ,index)
                                               (eval_subprogram-*t env fn params args)))
@@ -281,14 +304,15 @@
                                 "~t0<~x1 ~s2eval_subprogram-*t ~x3 ~@4 ~x5 (~@6)~%"
                                 (pairlis2
                                  acl2::*base-10-chars*
-                                 (list (1+ index) index (if errmsg "**" "") fn
-                                       (if errmsg
-                                           (if (msgp errmsg)
-                                               errmsg
-                                             (msg "~x0" errmsg))
-                                         retval-msg)
-                                       (if errmsg evres retval)
-                                       (fgl::g-concrete->val pos-msg)))
+                                 (replace-big-numbers
+                                  (list (1+ index) index (if errmsg "**" "") fn
+                                        (if errmsg
+                                            (if (msgp errmsg)
+                                                errmsg
+                                              (msg "~x0" errmsg))
+                                          retval-msg)
+                                        evres ;; (if errmsg evres retval)
+                                        (fgl::g-concrete->val pos-msg))))
                                 0 '(nil 5 8 nil) nil))))))
                         res)))))))
 
@@ -297,8 +321,11 @@
 (defmacro reference-ctrex-mode (val)
   (if val
       '(progn (fgl::remove-fgl-rewrite eval_subprogram-*t-print)
-              (fgl::add-fgl-rewrite eval_subprogram-*t-print-reference-ctrex))
-    '(progn (fgl::add-fgl-rewrite eval_subprogram-*t-print)
+              (fgl::add-fgl-rewrite
+               eval_subprogram-*t-print-reference-ctrex
+                :order `(:prio ,*eval_subprogram-print-priority*)))
+    '(progn (fgl::add-fgl-rewrite eval_subprogram-*t-print
+                                  :order `(:prio ,*eval_subprogram-print-priority*))
             (fgl::remove-fgl-rewrite eval_subprogram-*t-print-reference-ctrex))))
 
 
