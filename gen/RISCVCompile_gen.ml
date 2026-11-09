@@ -14,10 +14,12 @@
 (* "http://www.cecill.info". We also give a copy in LICENSE.txt.            *)
 (****************************************************************************)
 
+open Gen_common
+
 open Sign
 
 module type Config = sig
-  include CompileCommon.Config
+  include XXXCompile_gen.Config
   val realdep : bool
 end
 
@@ -32,7 +34,7 @@ module Make(Cfg:Config) : XXXCompile_gen.S  =
           let naturalsize = naturalsize
           let  moreedges = Cfg.moreedges
         end)
-    include CompileCommon.Make(Cfg)(RISCV)
+    include XXXCompile_gen.Make(Cfg)(RISCV)
 
     let ppo _f k = k
 
@@ -77,7 +79,7 @@ module Make(Cfg:Config) : XXXCompile_gen.S  =
     let amoor_as_load mo r1 r2 = AV.Amo (AV.AMOOR,wloc,mo,r1,zero,r2)
     and swap_as_store mo r1 r2 = AV.Amo (AV.AMOSWAP,wloc,mo,zero,r1,r2)
 
-    let as_amo = Cfg.variant Variant_gen.AsAmo
+    let as_amo = Variant_gen.has Variant_gen.AsAmo Cfg.variant
 
     let ldr mo r1 r2 =  match mo with
     |AV.Rlx -> AV.Load (wloc,Signed,mo,r1,0,r2)
@@ -584,5 +586,4 @@ module Make(Cfg:Config) : XXXCompile_gen.S  =
           List.rev_map (fun r -> r,0) rs
     | Some _|None -> fun _ -> []
 
-    include NoInfo
   end

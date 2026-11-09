@@ -132,6 +132,7 @@ module Make
       let (>>*==) = M.(>>*==)
       let (>>**==) = M.(>>**==)
       let (>>|) = M.(>>|)
+      let (and*) = M.(>>|)
       let (>>||) = M.para_atomic
       let (>>!) = M.(>>!)
       let (>>::) = M.(>>::)
@@ -1000,7 +1001,7 @@ module Make
        * check perfomed early in standard
        * (ie non-pte2) mode.
        *)
-       
+
 
       let set_elr_el1 v ii =
         write_reg AArch64Base.elr_el1 v ii
@@ -2189,19 +2190,25 @@ Arguments:
                    (* Some, must fail when size differ *)
                    not (MachSize.equal szr sz)
               end in
-            M.aarch64_store_conditional must_fail
-              (read_reg_ord ResAddr ii)
-              mv ma
-              (write_reg ResAddr V.zero ii)
-              (fun v -> write_reg rr v ii)
-              (mw an ac))
+            let write_res = write_reg ResAddr V.zero ii in
+            let read_res = read_reg_ord ResAddr ii in
+            let branch _ = commit_pred ii in
+            let mno =
+              let write_rr = write_reg rr V.one ii
+              and noact _ _ _ = M.mk_singleton_es Act.NoAction ii in
+              M.aarch64_store_excl read_res mzero ma branch write_res write_rr noact
+            and mok =
+              let write_rr = write_reg rr V.zero ii
+              and write_mem = mw an ac in
+              M.aarch64_store_excl read_res mv ma branch write_res write_rr write_mem in
+            if must_fail then mno else M.altT mno mok)
           (to_perms "w" sz)
           (read_reg_addr rd ii)
           ms an ii
 
       let stxr sz t rr rs rd ii =
         do_stxr
-          (read_reg_ord_sz sz rs ii)
+          (read_reg_data_sz sz rs ii)
           (fun an ac ea resa v  -> write_mem_atomic sz an aexp ac ea v resa ii)
           sz t rr rd ii
 
@@ -2211,11 +2218,11 @@ Arguments:
           (M.unitT (V.zero))
           (fun an ac ea resa _ ->
             begin
-              (read_reg_ord_sz sz rs1 ii >>> fun v ->
+              (read_reg_data_sz sz rs1 ii >>> fun v ->
                write_mem_atomic sz an aexp ac ea v resa ii)
               >>||
                 (add_size ea sz >>= fun a ->
-                 read_reg_ord_sz sz rs2 ii >>> fun v ->
+                 read_reg_data_sz sz rs2 ii >>> fun v ->
                  check_morello_for_write
                    (fun a ->
                      check_mixed_write_mem sz an aexp ac a v ii) a v ii)
@@ -2503,7 +2510,6 @@ Arguments:
       (* Neon/SVE/SME instructions *)
       let (let>*) = M.bind_control_set_data_input_first
       let (let>=) = M.(>>=)
-      let (and*) = M.(>>|)
       let (let<>=) = M.bind_data_to_output
 
       (* Utility that performes an `N`-bit load as two independent `N/2`-bit
@@ -2836,7 +2842,7 @@ Arguments:
           write_reg_predicate p new_val ii >>|
           ( let last idx = get_predicate_last new_val psize idx in
             (* Fisrt active *)
-            let>= n = last 0 
+            let>= n = last 0
             and* z =
               let rec reduce idx op = match idx with
               | 0 ->  op >>| last idx >>= fun (v1,v2) -> M.op Op.Or v1 v2
@@ -3315,7 +3321,7 @@ Arguments:
                 and* v = scalable_getlane v idx esize >>= demote in
                 write_mem sz aexp Access.VIR addr v ii
               in
-              is_active_element p pred psize idx ii store (M.unitT ())
+              is_active_element p pred psize idx ii store (no_action ii)
             in
             let ops = List.map op (Misc.interval 0 nelem) in
             List.fold_right M.seq_mem_list ops (M.unitT [])
@@ -3373,7 +3379,7 @@ Arguments:
             let>= v = scalable_getlane v idx esize in
             let>= v = demote v in
             write_mem sz aexp Access.VIR addr v ii in
-          is_active_element r pred psize idx ii store (M.unitT ())
+          is_active_element p pred psize idx ii store (no_action ii)
         in
         let ops = List.map op (Misc.interval 0 nelem) in
         List.fold_right M.seq_mem_list ops (M.unitT [()])
@@ -3441,7 +3447,7 @@ Arguments:
                 (M.op1 (Op.AddK offset) base >>|
                  (za_getlane_dir dir orig tile slice (V.intToV idx) esize >>= demote)
                  >>= fun (addr,v) -> write_mem sz aexp Access.VIR addr v ii)
-                (M.unitT ())
+                (no_action ii)
             in
             let rec reduce idx op =
               match idx with
@@ -3598,7 +3604,7 @@ Arguments:
         (read_reg_ord rn ii >>= loc_extract) >>|
         (read_reg_ord rm ii >>= fun v ->
           (* We support only 8 colors *)
-          M.op Op.Or v (V.intToV 0xff00)) >>= 
+          M.op Op.Or v (V.intToV 0xff00)) >>=
         fun (addr,exclude) ->
           let set color =
             let tag = V.Val (Constant.Tag (Misc.tag_of_int color)) in
@@ -3716,8 +3722,17 @@ Arguments:
 (* Guarded Control Stack *)
 (*************************)
       module GCSSem = struct
+        let base_mk_fault = mk_fault
+
         let mk_fault action ft ii =
           emit_fault None action Dir.R Annot.N (Some ft) None ii
+
+        let lift_fault dir txt ft ii =
+          let>* () = commit_pred_txt txt ii in
+          let lbl_v = get_instr_label ii.A.proc ii in
+          let* () = set_elr_el1 lbl_v ii
+          and* () = base_mk_fault None dir Annot.N ii ft None in
+          M.ignore () >>! B.fault [AArch64Base.elr_el1, lbl_v]
 
         let get_cap mask v =
           M.op1 Op.Offset v >>= M.op Op.And mask
@@ -3742,6 +3757,14 @@ Arguments:
 
         let read ac an a ii = do_read_mem_ret quad an AArch64Explicit.(NExp GCS) ac a ii
         and write ac an a v ii = do_write_mem quad an AArch64Explicit.(NExp GCS) ac a v ii
+
+        let bind_data_gcspr m ii =
+          let open AArch64Base in
+          let rA = SysReg GCSPR_EL1 in
+          let read e = (is_this_reg rA e) && (E.is_reg_load e ii.A.proc)
+          and write e = (is_this_reg rA e) && (E.is_reg_store e ii.A.proc) in
+          M.short read write m
+
       end
 
 
@@ -3764,154 +3787,168 @@ Arguments:
       let gcspushm rs ii =
         let open AArch64Base in
         let an = Annot.N
-        and rA = SysReg GCSPR_EL1
-        and off = MachSize.nbytes quad in
-        let m =
-          read_reg_addr rA ii >>= fun addr ->
-            M.add addr (V.intToV (-off)) >>= fun a_virt ->
-            let mop ac a _v =
-                write_reg rA a_virt ii >>|
-                M.data_input_next
-                (read_reg_data rs ii)
-                (fun v -> GCSSem.write ac an a v ii)
-                >>= M.ignore >>= fun () -> B.nextSetT rA a_virt in
-            lift_memop rA Dir.W true false
-            (fun ac ma mv ->
-              if is_branching && Access.is_physical ac then
-                M.bind_ctrldata_data ma mv (fun a v -> mop ac a v)
-              else
-                ma >>| mv >>= fun (a,v) -> mop ac a v)
-            (to_perms "w" quad)
-            (M.unitT a_virt)
-            mzero
-            an
-            ii in
-        (* Value writen to GCSPR depends on previous read *)
-        let read e = (is_this_reg rA e) && (E.is_reg_load e ii.A.proc)
-        and write e = (is_this_reg rA e) && (E.is_reg_store e ii.A.proc) in
-        M.short read write m
+        and rA = SysReg GCSPR_EL1 in
+        let ma =
+          let off = V.intToV (-MachSize.nbytes quad) in
+          let* a = read_reg_addr rA ii in
+          M.add a off in
+        let* a_virt, ma = M.delay ma in
+        let mv = read_reg_data rs ii
+        and mop ac ma mv =
+          let write_rA = write_reg rA a_virt ii in
+          let do_gcs_write a v = GCSSem.write ac an a v ii in
+          if is_branching && Access.is_physical ac then
+            let mop a =
+              let* () = write_rA
+              and* () = M.data_input_next mv (do_gcs_write a) in
+            B.nextSetT rA a_virt in
+            let m = ma >>*= mop in
+            M.short E.is_mem_load E.is_mem_store m
+          else
+            let* a =
+              let (let**) = M.(>>==) in
+              let** a = ma in
+              let* () = write_rA in
+              M.unitT a
+            and* v = mv in
+            let* () = do_gcs_write a v in
+            B.nextSetT rA a_virt in
+        let m = lift_memop rA Dir.W true false mop (to_perms "w" quad) ma
+          mv an ii in
+        GCSSem.bind_data_gcspr m ii
 
       let gcspopm rd ii =
         let open AArch64Base in
         let an = Annot.N
         and rA = SysReg GCSPR_EL1
-        and off = MachSize.nbytes quad in
-        let m =
-        read_reg_addr rA ii >>= fun a_virt ->
-          let mop ac a =
-            let m = GCSSem.read ac an a ii >>= fun v ->
-              let commit = commit_pred_txt (Some "PCAligned") ii in
-              let mok =
-                let(>>*=) = M.bind_control_set_data_input_first in
-                commit >>*= fun () ->
-                  M.add a_virt (V.intToV off) >>= fun new_addr ->
-                    write_reg rd v ii >>|
-                    write_reg rA new_addr ii
-                    >>= M.ignore >>= B.next1T in
-              let mask = V.intToV 0x3 in
-               GCSSem.get_cap mask v >>= fun cap ->
-               M.delay_kont "gcspopm(fault)"
-               (M.op Op.Ne cap V.zero)
-               (fun nonzero action ->
-                 let open FaultType.AArch64 in
-                 let mno = GCSSem.mk_fault action (GCSCheck POPM) ii in
-                 let mok = action >>= fun _ -> mok in
-                 M.choiceT nonzero mno mok)
-            in
-            (* Write to Rd depends on read from Shadow Stack *)
-            M.short (E.is_mem_load) (is_this_reg rd) m in
-          do_lift_memop rA Dir.R false false
-          (fun ac ma _mv ->
-            if Access.is_physical ac then
-              M.bind_ctrldata ma (mop ac)
-            else
-              ma >>= mop ac)
-          (to_perms "r" quad)
-          (M.unitT a_virt)
-          mzero
-          an
-          ii
-          Fun.id
-          DISide.Data
-        in
-        (* Value writen to GCSPR depends on previous read *)
-        let read e = (is_this_reg rA e) && (E.is_reg_load e ii.A.proc)
-        and write e = (is_this_reg rA e) && (E.is_reg_store e ii.A.proc) in
-        M.short read write m
+        and is_reg_write reg e =
+          (is_this_reg reg e) && (E.is_reg_store e ii.A.proc) in
+        let ma = read_reg_addr rA ii in
+        let* a_virt, ma = M.delay ma in
+        let do_gcs_read ac a =
+          let m =
+            let* v = GCSSem.read ac an a ii in
+            let mok =
+              let>* () = commit_pred_txt (Some "PCAligned") ii in
+              let* addr =
+                let off = MachSize.nbytes quad in
+                M.add a_virt (V.intToV off) in
+              let* () = write_reg rd v ii
+              and* () = write_reg rA addr ii in
+              B.nextSetT rA addr in
+            let mno =
+              let open FaultType.AArch64 in
+              let ft = Some (GCSCheck POPM) in
+              GCSSem.lift_fault Dir.R (Some "PCAligned") ft ii in
+            let* is_aligned =
+              let* cap =
+                let mask = V.intToV 0x3 in
+                GCSSem.get_cap mask v in
+              M.op Op.Eq cap V.zero in
+            M.choiceT is_aligned mok mno
+          in
+          M.short E.is_mem_load (is_reg_write rd) m in
+        let mop ac ma _mv =
+          if Access.is_physical ac then
+            M.bind_ctrldata ma (do_gcs_read ac)
+          else
+            ma >>= do_gcs_read ac in
+        let m = do_lift_memop rA Dir.R false false mop (to_perms "r" quad) ma
+          mzero an ii Fun.id DISide.Data in
+        GCSSem.bind_data_gcspr m ii
 
-      let blop v_ret write_linkreg branch bop ii =
+      let blop v_ret branch ii =
         let open AArch64Base in
         let an = Annot.N
-        and rA = SysReg GCSPR_EL1
-        and off = MachSize.nbytes quad in
-        read_reg_addr rA ii >>= fun addr -> M.add addr (V.intToV (-off)) >>= fun a_virt ->
-          let mop ac a v =
-            GCSSem.write ac an a v ii >>|
-            write_reg rA a_virt ii >>|
-            write_linkreg >>= M.ignore in
-          do_lift_memop rA Dir.W true false
-          (fun ac ma mv ->
-            let m =
-              if is_branching && Access.is_physical ac then
-                M.bind_ctrldata_data ma mv (fun a v -> bop (mop ac a v) branch)
-              else
-                ma >>| mv >>= fun (a,v) -> bop (mop ac a v) branch
-            in
-            (* Value writen to GCSPR depends on previous read *)
-            let read e = (is_this_reg rA e) && (E.is_reg_load e ii.A.proc)
-            and write e = (is_this_reg rA e) && (E.is_reg_store e ii.A.proc) in
-            M.short read write m)
-          (to_perms "w" quad)
-          (M.unitT a_virt)
-          (M.unitT v_ret)
-          an
-          ii
-          Fun.id
-          DISide.Data
+        and rA = SysReg GCSPR_EL1 in
+        let ma =
+          let off = V.intToV (-MachSize.nbytes quad) in
+          let* a = read_reg_addr rA ii in
+          M.add a off in
+        let* a_virt, ma = M.delay ma in
+        let check_branch ac ma _mv =
+          let write_rA = write_reg rA a_virt ii
+          and write_lr = write_reg linkreg v_ret ii
+          and write_gcs_mem a = GCSSem.write ac an a v_ret ii
+          and bds = [rA, a_virt; AArch64Base.linkreg, v_ret] in
+          if is_branching && Access.is_physical ac then
+            let (let*=) = M.(>>*=) in
+            let*= a = ma in
+            let* b =
+              let* b = branch bds
+              and* () = write_rA
+              and* () = write_lr
+              and* () = write_gcs_mem a in
+              M.unitT b in
+            M.unitT b
+          else
+            let* b = branch bds
+            and* () = write_lr
+            and* () =
+              let* a = ma in
+              let* () = write_rA
+              and* () = write_gcs_mem a in
+              M.unitT () in
+            M.unitT b in
+        let m = do_lift_memop rA Dir.W true false check_branch
+            (to_perms "w" quad) ma mzero an ii Fun.id DISide.Data in
+        (* Value writen to GCSPR depends on previous read *)
+        let m = GCSSem.bind_data_gcspr m ii in
+        M.short E.is_mem_load E.is_mem_store m
 
       let retop test i r ii =
         let open AArch64Base in
         let an = Annot.N
         and rA = SysReg GCSPR_EL1
         and off = MachSize.nbytes quad in
-        read_reg_addr rA ii >>= fun a_virt ->
-          do_lift_memop rA Dir.R false false
-          (fun ac ma mv ->
-            let m =
-              mv >>|
-              (let(>>=) = if Access.is_physical ac then M.bind_ctrldata else (>>=) in
-                ma >>= fun addr ->
-                  GCSSem.read ac an addr ii) >>= fun (target,v) ->
-                    let commit =
-                      let cond = Printf.sprintf "target==%d:%s" ii.A.proc (A.pp_reg r) in
-                        commit_pred_txt (Some cond) ii in
-                    let mok =
-                      let(>>*=) = M.bind_control_set_data_input_first in
-                      commit >>*= fun () ->
-                        (M.add a_virt (V.intToV off) >>= fun new_addr ->
-                          write_reg rA new_addr ii) >>|
-                        do_indirect_jump test [] i ii target >>= fun (_, b) -> M.unitT b in
-                    M.delay_kont "ret(fault)"
-                    (M.op Op.Ne v target)
-                    (fun cond action ->
-                      let open FaultType.AArch64 in
-                      let mno = GCSSem.mk_fault action (GCSCheck PRET) ii in
-                      let mok = action >>= fun _ -> mok in
-                      M.choiceT cond mno mok)
-              in
-              (* Value writen to GCSPR depends on previous read *)
-              let read e = (is_this_reg rA e) && (E.is_reg_load e ii.A.proc)
-              and write e = (is_this_reg rA e) && (E.is_reg_store e ii.A.proc) in
-              let m = M.short read write m in
-              (* Branch depends on destination register (or LR) *)
-              M.short (is_this_reg r) (E.is_bcc) m)
-          (to_perms "r" quad)
-          (M.unitT a_virt)
-          (read_reg_ord r ii)
-          an
-          ii
-          Fun.id
-          DISide.Data
+        let ma = read_reg_addr rA ii
+        and mv = read_reg_ord r ii in
+        let cond_txt =
+          Some (Printf.sprintf "target==%d:%s" ii.A.proc (A.pp_reg r)) in
+        let* a_virt, ma = M.delay ma in
+        let mop ac ma mv =
+          let do_gcs_read ac addr =
+            let (and**) = M.para_input_right in
+            let* target = mv
+            and** gcs_target = GCSSem.read ac an addr ii in
+            let* gcs_check = M.op Op.Eq gcs_target target in
+            let mok target =
+              let>* () = commit_pred_txt cond_txt ii in
+              let* new_addr = M.add a_virt (V.intToV off) in
+              let* () = write_reg rA new_addr ii
+              and* b =
+                let bds = [rA, new_addr] in
+                do_indirect_jump test bds i ii target in
+              M.unitT b
+            and mno =
+              let open FaultType.AArch64 in
+              let ft = Some (GCSCheck PRET) in
+              GCSSem.lift_fault Dir.R (Some "GCSCheck PRET") ft ii in
+            M.choiceT gcs_check (mok target) mno in
+          if Access.is_physical ac then
+            M.bind_ctrldata ma (do_gcs_read ac)
+          else
+            ma >>= do_gcs_read ac
+        in
+        let m = do_lift_memop rA Dir.R false false mop
+          (to_perms "r" quad) ma mv an ii Fun.id DISide.Data in
+        let m = GCSSem.bind_data_gcspr m ii in
+        let is_reg_read r e =
+          (is_this_reg r e) && (E.is_reg_load e ii.A.proc) in
+        let is_gcs_mem_read e =
+          E.is_mem_load e && Act.is_gcs e.E.action in
+        let m = M.short (is_reg_read r) (E.is_pred_txt cond_txt) m in
+        let* b, m = M.delay m in
+        match b with
+          | B.Fault _ ->
+              (* only one execution for the case that faults *)
+              m
+          | _ ->
+            (* The destination of RET can be determined by either
+            the GCS Memory Read Effect or the Register Read Effect*)
+            M.altT
+              (M.short is_gcs_mem_read E.is_bcc m)
+              (M.short (is_reg_read r) E.is_bcc m)
 
       let gcsss1 r ii =
         let open AArch64Base in
@@ -3992,72 +4029,69 @@ Arguments:
             do_lift_memop ~tag rA dir updatedb checked mop perms ma mv an ii Fun.id DISide.Data in
           do_cas_with lift_memop quad Annot.N r ma mv mop_success mop_fail_with_wb mop_fail_no_wb false ii)
 
-    let gcsss2 r ii =
-      let open AArch64Base in
-      let an = Annot.N
-      and rA = SysReg GCSPR_EL1
-      and off = MachSize.nbytes quad in
-      let m =
-      M.delay_kont "gcsss2"
-      (read_reg_addr rA ii)
-      (fun a_virt ma ->
-      let mop ac incoming =
-        let m = GCSSem.read ac Annot.A incoming ii >>= fun outgoing ->
-          let mask = V.intToV 0x7 in
-          GCSSem.get_cap mask outgoing >>= fun cap ->
-            let(>>*=) = M.bind_control_set_data_input_first in
-            let commit =
-              let cond = Printf.sprintf "InProgress([%s])" (V.pp_v incoming) in
-              commit_pred_txt (Some cond) ii in
-            let mok =
-              commit >>*= fun () ->
-                let mop ac a outgoing =
-                  (GCSSem.reset_cap mask outgoing >>= M.add (V.intToV (-off)) >>= fun v -> write_reg r v ii) >>|
-                   (M.add a_virt (V.intToV (off)) >>= fun new_addr ->
-                      write_reg rA new_addr ii) >>|
-                      (GCSSem.make_valid outgoing >>= fun outgoing_value -> GCSSem.write ac Annot.L a outgoing_value ii)
-                in
-                lift_memop r Dir.W true false
-                (fun ac ma mv ->
-                  if is_branching && Access.is_physical ac then
-                    M.bind_ctrldata_data ma mv (fun a v -> mop ac a v)
-                  else
-                    ma >>| mv >>= fun (a,v) -> mop ac a v)
-                (to_perms "w" quad)
-                (GCSSem.reset_cap mask outgoing >>= M.add (V.intToV (-off)))
-                (M.unitT outgoing)
-                an
-                ii in
-            let inprogress = V.intToV 0x5 in
-            M.delay_kont "gcsss2(fault)"
-            (M.op Op.Ne cap inprogress)
-            (fun notvalid action ->
-              let open FaultType.AArch64 in
-              let mno = GCSSem.mk_fault action (GCSCheck SS2) ii in
-              let mok = action >>= fun _ -> mok in
-              M.choiceT notvalid mno mok)
-          in
-        (* Register write and write to other stack depend on load from Shadow Stack *)
-        let store e = (E.is_mem_store e) || (is_this_reg r e) in
-        M.short (E.is_mem_load) store m in
-      do_lift_memop rA Dir.R false false
-      (fun ac ma _mv ->
-        if Access.is_physical ac then
-          M.bind_ctrldata ma (mop ac)
-        else
-          ma >>= mop ac)
-      (to_perms "r" quad)
-      ma
-      mzero
-      an
-      ii
-      Fun.id
-      DISide.Data) in
-      (* Value writen to GCSPR depends on previous read *)
-      let read e = (is_this_reg rA e) && (E.is_reg_load e ii.A.proc)
-      and write e = (is_this_reg rA e) && (E.is_reg_store e ii.A.proc) in
-      M.short read write m
+      let ( let@ ) = ( @@ )
 
+      let lift_gcs_access ii dir ma mop =
+        let perm, updatedb = match dir with Dir.R -> "r", false | Dir.W -> "w", true in
+        do_lift_memop AArch64Base.ZR dir updatedb false
+          (fun ac ma _ ->
+            let* v, ma = M.delay ma in
+            mop (v, ac, ma))
+          (to_perms perm quad) ma mzero Annot.N ii Fun.id DISide.Data
+
+      let gcsss2 r ii =
+        let with_data_from ma mb = M.data_input_next ma (fun _ -> mb) in
+        let write_reg ii r addr = write_reg r addr ii in
+        let open AArch64Base in
+        let rA = SysReg GCSPR_EL1 and off = MachSize.nbytes quad in
+        let* _, mread_gcspr = M.delay (read_reg_addr rA ii) in
+        let@ incoming, ac, mread_incoming = lift_gcs_access ii Dir.R mread_gcspr in
+        let read_outgoing =
+          let@ addr = M.bind_ctrldata_second_outputs mread_incoming in
+          GCSSem.read ac Annot.A addr ii
+        in
+        let* outgoing, mread_outgoing = M.delay read_outgoing in
+        let mask = V.intToV 0x7 in
+        let* cap = GCSSem.get_cap mask outgoing in
+        let commit =
+          let cond = Printf.sprintf "InProgress([%s])" (V.pp_v incoming) in
+          with_data_from mread_outgoing (commit_pred_txt (Some cond) ii)
+        in
+        let mok =
+          let@ () = M.bind_ctrl commit in
+          let* out_addr =
+            GCSSem.reset_cap mask outgoing >>= M.add (V.intToV (-off))
+          in
+          let@ _, ac, mwrite_addr = lift_gcs_access ii Dir.W (M.unitT out_addr) in
+          let@ _ = M.bind_control_set_input_first mwrite_addr in
+          let write_target_reg =
+            with_data_from mread_outgoing (write_reg ii r out_addr)
+          in
+          let update_gcspr =
+            let@ a_virt = M.data_input_next mread_gcspr in
+            M.add a_virt (V.intToV off) >>= write_reg ii rA
+          in
+          let write_outgoing_cap =
+            let* outgoing_value = GCSSem.make_valid outgoing in
+            let@ addr = M.data_input_next mwrite_addr in
+            let@ _ = M.data_input_next mread_outgoing in
+            let@ () =
+              M.bind_order_set_input_first
+                (GCSSem.write ac Annot.L addr outgoing_value ii)
+            in
+            create_barrier GCSB ii
+          in
+          let* _ = write_target_reg >>| update_gcspr >>| write_outgoing_cap in
+          B.nextT
+        in
+        let inprogress = V.intToV 0x5 in
+        let* notvalid = M.op Op.Ne cap inprogress in
+        let mno =
+          with_data_from mread_outgoing
+            (GCSSem.lift_fault Dir.R (Some "GCS Data Check")
+              (Some FaultType.AArch64.(GCSCheck SS2)) ii)
+        in
+        M.choiceT notvalid mno mok
 
 (********************)
 (* Main entry point *)
@@ -4095,25 +4129,31 @@ Arguments:
            >>= fun () -> M.unitT (B.CondJump (v,tgt2tgt  ii l))
         | I_BL l ->
            let v_ret = get_link_addr test ii in
-           let write_linkreg = write_reg AArch64Base.linkreg v_ret ii in
-           let branch () = M.unitT (B.Jump (tgt2tgt ii l,[AArch64Base.linkreg,v_ret])) in
-           let bop a b = M.bind_order a b in
            if gcs then
-            blop v_ret write_linkreg branch bop ii
+             let branch bds =
+               M.unitT (B.Jump (tgt2tgt ii l,bds)) in
+             blop v_ret branch ii
            else
-            bop write_linkreg branch
+             let branch =
+               let bds = [AArch64Base.linkreg,v_ret] in
+               M.unitT (B.Jump (tgt2tgt ii l, bds)) in
+             let write_lr = write_reg AArch64Base.linkreg v_ret ii in
+             M.para_bind_output_right write_lr (fun () -> branch)
         | I_BR r as i ->
             read_reg_ord r ii >>= do_indirect_jump test [] i ii
         | I_BLR r as i ->
            let v_ret = get_link_addr test ii in
            let read_rn = read_reg_ord r ii in
-           let branch = read_rn >>= do_indirect_jump test [AArch64Base.linkreg,v_ret] i ii in
-           let write_linkreg = write_reg AArch64Base.linkreg v_ret ii in
-           let bop a b = a >>| b >>= fun (_, b) -> M.unitT b in
            if gcs then
-            blop v_ret write_linkreg branch bop ii
+             let branch bds =
+               read_rn >>= do_indirect_jump test bds i ii in
+             blop v_ret branch ii
            else
-            bop write_linkreg branch
+             let branch =
+               let bds = [AArch64Base.linkreg,v_ret] in
+               read_rn >>= do_indirect_jump test bds i ii in
+             let write_lr = write_reg AArch64Base.linkreg v_ret ii in
+             M.para_bind_output_right write_lr (fun () -> branch)
         | I_RET None when C.variant Variant.Telechat ->
            M.unitT B.Exit
         | I_RET ro as i ->
@@ -5205,7 +5245,7 @@ Arguments:
       let mk_mop_fetch exposed_page exposed_label test ii =
         let module InstrSet = AArch64.V.Cst.Instr.Set in
         let relevant_pagelbls = get_instr_ptevals test in
-       
+
         let default_cands =
           InstrSet.empty
           |> InstrSet.add ii.A.inst
@@ -5294,7 +5334,7 @@ Arguments:
         let is_on_exported_page =
           match ii.A.rel_addr with
           | Some (A.V.Val c) -> begin
-            let this_lbl = c in 
+            let this_lbl = c in
             List.exists
               (fun ttd_lbl ->
                 let this_triple = Constant.unmk_sym_virtual_label_with_offset this_lbl in

@@ -14,6 +14,7 @@
 (* "http://www.cecill.info". We also give a copy in LICENSE.txt.            *)
 (****************************************************************************)
 
+open Gen_common
 open Printf
 
 module type Config = sig
@@ -92,7 +93,6 @@ let () =
   try
     let module C = struct
 (* Dump all *)
-      let verbose = !Config.verbose
       let generator = Config.baseprog
       let debug = !Config.debug
       let hout = match !Config.hout with

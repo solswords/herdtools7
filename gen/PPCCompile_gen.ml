@@ -14,10 +14,12 @@
 (* "http://www.cecill.info". We also give a copy in LICENSE.txt.            *)
 (****************************************************************************)
 
+open Gen_common
+
 open Printf
 open Code
 module type Config = sig
-  include CompileCommon.Config
+  include XXXCompile_gen.Config
   val realdep : bool
 end
 
@@ -34,7 +36,7 @@ module Make(O:Config)(C:sig val eieio : bool end) : XXXCompile_gen.S =
           let moreedges = O.moreedges
         end)
 
-    include CompileCommon.Make(O)(PPC)
+    include XXXCompile_gen.Make(O)(PPC)
 
     let r0 = PPC.Ireg PPC.GPR0
 
@@ -93,7 +95,7 @@ module Make(O:Config)(C:sig val eieio : bool end) : XXXCompile_gen.S =
         else k)
 
     let () =
-      if O.verbose > 0 then begin
+      if O.debug.Debug_gen.parser then begin
         eprintf "PPO is:\n" ;
         ppo (fun r () -> eprintf "%s\n" (R.pp_relax r)) ()
       end
@@ -535,5 +537,4 @@ module Make(O:Config)(C:sig val eieio : bool end) : XXXCompile_gen.S =
 
     let get_xstore_results _ = []
 
-    include NoInfo
   end

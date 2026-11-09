@@ -14,6 +14,8 @@
 (* "http://www.cecill.info". We also give a copy in LICENSE.txt.            *)
 (****************************************************************************)
 
+open Gen_common
+
 module type Config = sig
   val eieio : bool
   val naturalsize : MachSize.sz
@@ -32,8 +34,6 @@ module Config =
 module Make(C:Config)  =
   struct
     include PPCBase
-    let tr_endian x = MachSize.tr_endian C.naturalsize x
-
     module ScopeGen = ScopeGen.NoGen
 
     include MachAtom.Make
@@ -106,6 +106,6 @@ module Make(C:Config)  =
           let free_registers = allowed_for_symb
           type arch_atom = atom
           module Value = Value
-          include NoSpecial
         end)
+        (ArchExtra_gen.NoSpecial)
   end

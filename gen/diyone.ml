@@ -14,6 +14,8 @@
 (* "http://www.cecill.info". We also give a copy in LICENSE.txt.            *)
 (****************************************************************************)
 
+open Gen_common
+
 open Printf
 
 module type Config = sig
@@ -21,7 +23,6 @@ module type Config = sig
   include DumpAll.Config
   val norm : bool
   val cpp : bool
-  val docheck : bool
 end
 
 module Make(O:Config) (M:Builder.S) =
@@ -36,12 +37,12 @@ module Make(O:Config) (M:Builder.S) =
     module Tar =
       Tar.Make
         (struct
-          let verbose = O.verbose
+          let verbose = if O.debug.Debug_gen.io then 1 else 0
           let outname = O.tarfile
         end)
 
     let tar_output_protect t filename =
-      if O.verbose > 0 then eprintf "File name: %s\n" filename ;
+      if O.debug.Debug_gen.io then eprintf "File name: %s\n" filename ;
       Misc.output_protect
         (fun chan -> M.dump_test_channel chan t) (Tar.outname filename)
 
@@ -74,25 +75,19 @@ module Make(O:Config) (M:Builder.S) =
         end
 
     let dump name es =
-	    let es = M.E.resolve_edges es in
+      let es = M.E.resolve_edges es in
       let module Normer = Normaliser.Make(O)(M.E) in
-      (* Default scope *)
-      let scope = Normer.get_nprocs es |> get_scope in
-      (* normalised name and scope *)
-      let normalised_name_scope es =
-        let module Namer = Namer.Make(M.A)(M.A)(M.E) in
-        let es = fst @@ M.C.resolve_edges es in
-        let base,es,nprocs = Normer.normalise_family es in
-        let scope = get_scope nprocs in
-        let name = Namer.mk_name base ?scope es in
-        name,scope in
+      let module Namer = Namer.Make(M.A)(M.A)(M.E) in
+      let es,_ = M.C.resolve_edges es in
+      let base,es,nprocs = Normer.normalise_family es in
+      let scope = get_scope nprocs in
       (* Decide the test name *)
-      let test_name,scope = match O.norm,name with
+      let test_name = match O.norm,name with
         (* User specified name *)
-        | false, Some name -> name,scope
+        | false, Some name -> name
         | true, _
         (* Default test name *)
-        | false, None -> normalised_name_scope es in
+        | false, None -> Namer.mk_name base ?scope es in
       let test_name = test_name ^ (Option.value ~default:"" O.sufname) in
       (* generate test from `es` *)
       let t = M.make_test test_name ~info:O.info ?scope es in
@@ -131,7 +126,7 @@ module Make(O:Config) (M:Builder.S) =
             | [x] -> x
             | _ ->
               Warn.user_error "`diyone7` only accepts exactly one input cycle." in
-        if O.verbose > 0 then
+        if O.debug.Debug_gen.parser then
           Printf.eprintf
             "Parsed edges: %s\n" (M.E.pp_edges es) ;
         match es with
@@ -197,7 +192,6 @@ let cpp = match !Config.arch with
 let () =
   let module Co = struct
 (* Dump all *)
-    let verbose = !Config.verbose
     let generator = Config.baseprog
     let debug = !Config.debug
     let hout = match !Config.hout with
@@ -240,7 +234,6 @@ let () =
   end in
   let module Build = Make(Co) in
   let module C = struct
-    let verbose = !Config.verbose
     let debug = !Config.debug
     let show = !Config.show
     let same_loc =

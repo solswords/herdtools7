@@ -18,7 +18,8 @@ module Config = struct
   let naturalsize = MachSize.Word
   let moreedges = false
   let fullmixed = false
-  let variant _ = false
+  let do_morello = false
+  let variant = Variant_gen.empty
 end
 
 module Make
@@ -26,27 +27,31 @@ module Make
       val naturalsize : MachSize.sz
       val moreedges : bool
       val fullmixed : bool
-      val variant : Variant_gen.t -> bool
+      val do_morello : bool
+      val variant : Variant_gen.set
     end) = struct
 
-let do_self = C.variant Variant_gen.Self
-let do_memtag = C.variant Variant_gen.MemTag
-let do_store_only = C.variant Variant_gen.StoreOnly
-let do_morello = C.variant Variant_gen.Morello
-let do_kvm = C.variant Variant_gen.KVM
-let do_neon = C.variant Variant_gen.Neon
-let do_sve = C.variant Variant_gen.SVE
-let do_sme = C.variant Variant_gen.SME
+let do_self = Variant_gen.has Variant_gen.Self C.variant
+let do_memtag = Variant_gen.has Variant_gen.MemTag C.variant
+let do_store_only = Variant_gen.has Variant_gen.StoreOnly C.variant
+let do_morello = C.do_morello
+let do_kvm = Variant_gen.has Variant_gen.KVM C.variant
+let do_neon = Variant_gen.has Variant_gen.Neon C.variant
+let do_sve = Variant_gen.has Variant_gen.SVE C.variant
+let do_sme = Variant_gen.has Variant_gen.SME C.variant
 let do_mixed = Variant_gen.is_mixed  C.variant
-let do_cu = C.variant Variant_gen.ConstrainedUnpredictable
+let do_cu = Variant_gen.has Variant_gen.ConstrainedUnpredictable C.variant
+let has_pair_access =
+  let open MachSize in
+  match C.naturalsize with
+  | Word|Quad -> true
+  | Byte|Short|S128 -> false
+
 
 open Code
 open Printf
 
 include MakeAArch64Base.Make(struct let is_morello = do_morello end)
-
-(* Little endian *)
-let tr_endian = Misc.identity
 
 module ScopeGen = ScopeGen.NoGen
 
@@ -58,7 +63,7 @@ module SIMD : sig
              |SvV|Sv1|Sv2i|Sv3i|Sv4i
              |NeP|NeAcqPc|NeRel|Ne1|Ne2|Ne3|Ne4|Ne2i|Ne3i|Ne4i|NePa|NePaN
 
-  include Atom.SIMD with type atom := atom
+  include Simd.S with type atom := atom
 
   val fold_neon : (atom -> 'a -> 'a) -> 'a -> 'a
   val fold_sve : (atom -> 'a -> 'a) -> 'a -> 'a
@@ -283,11 +288,11 @@ module StructuredAtom : sig
 
   type atomic_access =
     | AtomicOrdinary
-    | AtomicSize of MachMixed.t
+    | AtomicSize of Mixed.t
 
   type t =
     | OrdinaryAccess of access_order
-    | MixedSizeAccess of access_order * MachMixed.t
+    | MixedSizeAccess of access_order * Mixed.t
     | ArrayCellAccess of access_order * int
     | MorelloAccess of access_order
     | PteAccess of atom_pte
@@ -307,8 +312,8 @@ module StructuredAtom : sig
   val access_order : t -> access_order option
   val pp : t -> string
   val pp_atom_separate : t -> string list
-  val get_access_atom : t option -> MachMixed.t option
-  val set_access_atom : t option -> MachMixed.t -> t option
+  val get_access_atom : t option -> Mixed.t option
+  val set_access_atom : t option -> Mixed.t -> t option
   val overlap : t -> t -> bool
   val is_ifetch : t option -> bool
   val is_pair : t option -> bool
@@ -328,7 +333,7 @@ end = struct
 
   type atomic_access =
     | AtomicOrdinary
-    | AtomicSize of MachMixed.t
+    | AtomicSize of Mixed.t
   let compare_atomic_access a1 a2 = match a1,a2 with
     | AtomicOrdinary,AtomicOrdinary -> 0
     | AtomicOrdinary,AtomicSize _ -> -1
@@ -339,7 +344,7 @@ end = struct
     (* Ordinary integer/general-purpose data access. *)
     | OrdinaryAccess of access_order
     (* Mixed-size slice of an ordinary access, as in `b0`, `h0`, or `w0`. *)
-    | MixedSizeAccess of access_order * MachMixed.t
+    | MixedSizeAccess of access_order * Mixed.t
     (* Natural-sized scalar access to a zero-based cell projection. *)
     | ArrayCellAccess of access_order * int
     (* Morello capability data access, as in `Pc`, `Ac`, `Qc`, or `Lc`. *)
@@ -503,7 +508,7 @@ end = struct
 
   let overlap a1 a2 =
     match get_access_atom (Some a1),get_access_atom (Some a2) with
-    | Some sz1,Some sz2 -> MachMixed.overlap sz1 sz2
+    | Some sz1,Some sz2 -> Mixed.overlap sz1 sz2
     | _,_ -> true
 
   let is_ifetch = function
@@ -601,7 +606,7 @@ end = struct
         |Some (MorelloAccess (`Plain|`Release))) -> true
       | _,_ -> false in
     let same_mixed =
-      Misc.opt_eq MachMixed.equal
+      Misc.opt_eq Mixed.equal
         (get_access_atom ar) (get_access_atom aw) in
     match rmw with
     | LrSc -> ok_rw ar aw && (do_cu || same_mixed)
@@ -739,7 +744,8 @@ end = struct
 
   let fold f r =
     let r = fold_accesses f r in
-    let r = if do_mixed then r else fold_pair_access f r in
+    let r = if do_mixed || not has_pair_access then r
+      else fold_pair_access f r in
     let r = if do_memtag then f MemoryTagAccess r else r in
     let r = if do_self then f InstrAccess r else r in
     if do_morello then f MorelloTagAccess (f MorelloSealAccess r) else r
@@ -929,8 +935,8 @@ module Value = struct
 end
 
 (* Mixed size *)
-module Mixed =
-  MachMixed.Make
+module MixedImpl =
+  Mixed.Make
     (struct
       let naturalsize = Some C.naturalsize
       let fullmixed = C.fullmixed
@@ -991,10 +997,10 @@ let is_ifetch = StructuredAtom.is_ifetch
 
    let tr_value ao v = match get_access_atom ao with
    | None -> v
-   | Some (sz,_) -> Mixed.tr_value sz v
+   | Some (sz,_) -> MixedImpl.tr_value sz v
 
    module ValsMixed =
-     MachMixed.Vals
+     Mixed.Vals
        (struct
          let naturalsize () = C.naturalsize
          let endian = endian
@@ -1251,14 +1257,16 @@ include
       let pp_reg = pp_reg
       let free_registers = free_registers
 
+      type arch_atom = atom
+      module Value = Value
+    end)
+    (struct
       type special = reg
       type special2 = reg
       type special3 = int * reg
       let specials = vregs
       let specials2 = pregs
       let specials3 = zaslices
-      type arch_atom = atom
-      module Value = Value
     end)
 
 end

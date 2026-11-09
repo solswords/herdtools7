@@ -14,13 +14,15 @@
 (* "http://www.cecill.info". We also give a copy in LICENSE.txt.            *)
 (****************************************************************************)
 
+open Gen_common
+
 val to_full :
     ('st -> 'p -> 'init -> 'n -> 'x -> 'r) ->
       'st -> 'p -> 'init -> 'n -> 'x  -> 'init * 'r * 'st
 
 module type Config = sig
   val hexa : bool
-  val variant : Variant_gen.t -> bool
+  val variant : Variant_gen.set
 end
 
 module type Extra = sig

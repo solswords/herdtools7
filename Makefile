@@ -353,7 +353,7 @@ diy-test:: diyone-basic-test
 diyone-basic-test:
 	@ echo
 	dune test gen/tests
-	@ echo "diy* basic test: OK"
+	@ echo "diy7 basic test: OK"
 
 diy-test:: diy-default-cycleonly
 diy-default-cycleonly::
@@ -412,6 +412,15 @@ diy-test-aarch64:
 		./gen/tests/AArch64.store \
 		$(REGRESSION_TEST_MODE)
 	@ echo "diyone7 AArch64 tests: OK"
+
+diy-test:: diy-test-aarch64.byte
+diy-test-aarch64.byte:
+	@ echo
+	$(DIYONE_TEST) \
+		-diyone-path $(DIYONE) \
+		./gen/tests/AArch64.byte \
+		$(REGRESSION_TEST_MODE)
+	@ echo "diyone7 AArch64 byte tests: OK"
 
 diy-test::  diy-test-C
 diy-test-C:

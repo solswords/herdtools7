@@ -33,12 +33,10 @@ type result =
 
 module type Config = sig
   include LexUtils.Config
-  val check_rename : string -> string option
 end
 
 module Default = struct
   include LexUtils.Default
-  let check_rename _ = None
 end
 
 let add_info buff k v =
@@ -70,6 +68,8 @@ rule main_pos = parse
     }
 
 and main start = parse
+| "(*" { skip_comment lexbuf ;  main start lexbuf }
+| '\n' { incr_lineno lexbuf ; main start lexbuf }
 | blank* (alpha|digit|'_')+ as arch
   blank+
   (testname as tname)
@@ -98,9 +98,6 @@ and main start = parse
       else
  (* GRR follow litmus here *)
         Misc.clean_name tname in
-    let tname = match O.check_rename tname with
-    | None -> tname
-    | Some n -> n in
     let names =
       { Name.name = tname ;
         file = init1.pos_fname ;
@@ -180,6 +177,14 @@ and find_eof = parse
 
 (* Change info in the init section *)
 and change_main buff p = parse
+| "(*" as lexed
+    { Buffer.add_string buff lexed ;
+      skip_comment_fun (Buffer.add_char buff) lexbuf ;
+      change_main buff p lexbuf }
+| '\n' as lexed
+    { incr_lineno lexbuf ;
+      Buffer.add_char buff lexed ;
+      change_main buff p lexbuf }
 | blank* (alpha|digit|'_')+
   blank+
   testname
@@ -191,6 +196,7 @@ and change_main buff p = parse
     incr_lineno lexbuf ;
     Buffer.add_string buff lexed ;
     change_info false p buff lexbuf }
+| "" { error "change_main" lexbuf }
 
 and change_info found p buff = parse
 | eof
@@ -228,6 +234,24 @@ and change_info found p buff = parse
       change_info found p buff lexbuf }
 | "" { error "change info" lexbuf }
 
+and change_name name buff = parse
+| "(*" as lexed
+    { Buffer.add_string buff lexed ;
+      skip_comment_fun (Buffer.add_char buff) lexbuf ;
+      change_name name buff lexbuf }
+| '\n' as lexed
+    { incr_lineno lexbuf ;
+      Buffer.add_char buff lexed ;
+      change_name name buff lexbuf }
+| (blank* (alpha|digit|'_')+ blank+ as prefix)
+  testname
+  { Buffer.add_string buff prefix ;
+    Buffer.add_string buff name ;
+    Echo.echo_fun lexbuf (Buffer.add_char buff) }
+
+and is_testname = parse
+| testname eof { true }
+| ""           { false }
 
 {
 
@@ -262,20 +286,14 @@ let split_lexbuf name lexbuf =
     try main_pos lexbuf
     with
     | LexMisc.Error (msg,loc) ->
-       failwith (Printf.sprintf "%s: splitter error in sublexer %s" (Pos.str_pos loc) msg)
+        Warn.user_error "%s: splitter error in sublexer %s"
+          (Pos.str_pos loc) msg
     | Assert_failure _ as e ->  raise e
     | e ->
        failwith (Printf.sprintf "%s: Uncaught exception in splitter %s" (Pos.str_pos lexbuf.lex_curr_p) (Printexc.to_string e))
   in
   if O.debug then show r ;
   r
-
-let reinfo p lexbuf =
-  let buff = Buffer.create 32 in
-  change_main buff p lexbuf ;
-  Buffer.contents buff
-
-let rehash v lexbuf = reinfo (MiscParser.hash_key,v) lexbuf
 
 let split name chan =
   let lexbuf = from_channel chan in
@@ -284,5 +302,20 @@ let split name chan =
 let split_string name s =
   let lexbuf = from_string s in
   split_lexbuf name lexbuf
+
+let reinfo p lexbuf =
+  let buff = Buffer.create 32 in
+  change_main buff p lexbuf ;
+  Buffer.contents buff
+
+let rehash v lexbuf = reinfo (MiscParser.hash_key,v) lexbuf
+
+let rename name lexbuf =
+  let buff = Buffer.create 32 in
+  change_name name buff lexbuf ;
+  Buffer.contents buff
+
+let testname_valid t = Lexing.from_string t |> is_testname
+
 end
 }

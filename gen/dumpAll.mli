@@ -14,8 +14,11 @@
 (* "http://www.cecill.info". We also give a copy in LICENSE.txt.            *)
 (****************************************************************************)
 
+open Gen_common
+
 module type Config = sig
-  include Top_gen.Config
+  val debug : Debug_gen.t
+  val hout : Hint.out
   val family : string option
   val canonical_only : bool
   val fmt : int
@@ -52,6 +55,8 @@ module Make(Config:Config) (T:Builder.S) : sig
 
 (* Remains abstract: for dumper internal usage *)
   type t
+
+  val ntests: t -> int
 
 (* Type of cycle generator *)
   type generator =
