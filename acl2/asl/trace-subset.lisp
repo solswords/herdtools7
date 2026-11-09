@@ -1238,8 +1238,7 @@
          :s_repeat (and (trace-subset-stmt-p x.body)
                         (trace-subset-expr-p x.test)
                         (trace-subset-maybe-expr-p x.limit))
-         :s_throw (and (trace-subset-expr-p x.val)
-                       (trace-subset-maybe-ty-p x.ty))
+         :s_throw (trace-subset-expr-p x.val)
          :s_try (and (trace-subset-stmt-p x.body)
                      (trace-subset-catcherlist-p x.catchers)
                      (trace-subset-maybe-stmt-p x.otherwise))
@@ -1335,10 +1334,8 @@
 (defthmd trace-subset-catcher-p-decomp
   (iff (trace-subset-catcher-p x)
        (b* (((catcher x)))
-         (and (trace-subset-ty-p x.ty)
-              (trace-subset-stmt-p x.stmt))))
+         (trace-subset-stmt-p x.stmt)))
   :hints(("Goal" :in-theory (enable trace-subset-catcher-p
-                                    trace-subset-ty-p
                                     trace-subset-stmt-p)
           :expand ((all-callsigs-catcher x)
                    (all-stmts-catcher x))))

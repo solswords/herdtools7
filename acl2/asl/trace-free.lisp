@@ -1866,8 +1866,7 @@
          :s_repeat (and (trace-free-stmt-p x.body)
                         (trace-free-expr-p x.test)
                         (trace-free-maybe-expr-p x.limit))
-         :s_throw (and (trace-free-expr-p x.val)
-                       (trace-free-maybe-ty-p x.ty))
+         :s_throw (trace-free-expr-p x.val)
          :s_try (and (trace-free-stmt-p x.body)
                      (trace-free-catcherlist-p x.catchers)
                      (trace-free-maybe-stmt-p x.otherwise))
@@ -1964,10 +1963,8 @@
 (defthmd trace-free-catcher-p-redef
   (iff (trace-free-catcher-p x)
        (b* (((catcher x)))
-         (and (trace-free-ty-p x.ty)
-              (trace-free-stmt-p x.stmt))))
+         (trace-free-stmt-p x.stmt)))
   :hints(("Goal" :in-theory (enable trace-free-catcher-p
-                                    trace-free-ty-p
                                     trace-free-stmt-p)
           :expand ((all-callsigs-catcher x)
                    (all-stmts-catcher x))))
