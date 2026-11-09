@@ -213,8 +213,7 @@
       :s_repeat (+ 1 (stmt-count* x.body)
                    (expr-count x.test)
                    (maybe-expr-count x.limit))
-      :s_throw (+ 1 (expr-count x.val)
-                  (maybe-ty-count x.ty))
+      :s_throw (+ 1 (expr-count x.val))
       :s_try (+ 1 (stmt-count* x.body)
                 (catcherlist-count* x.catchers)
                 (maybe-stmt-count* x.otherwise))
@@ -236,7 +235,7 @@
     :measure (catcher-count x)
     :returns (count posp :rule-classes :type-prescription)
     (b* (((catcher x)))
-      (+ 1 (ty-count x.ty) (stmt-count* x.stmt))))
+      (+ 1 (stmt-count* x.stmt))))
 
   (define catcherlist-count* ((x catcherlist-p))
     :measure (catcherlist-count x)
@@ -344,8 +343,7 @@
   (defthm stmt_desc-count*-s_throw
     (implies (stmt_desc-case x :s_throw)
              (b* (((s_throw x)))
-               (< (+ (expr-count x.val)
-                     (maybe-ty-count x.ty))
+               (< (expr-count x.val)
                   (stmt_desc-count* x))))
     :rule-classes :linear)
   
@@ -384,7 +382,7 @@
 
   (defthm catcher-count*-linear
     (b* (((catcher x)))
-      (< (+ (ty-count x.ty) (stmt-count* x.stmt)) (catcher-count* x)))
+      (< (stmt-count* x.stmt) (catcher-count* x)))
     :rule-classes :linear)
 
   (defthm catcherlist-count*-linear

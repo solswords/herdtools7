@@ -185,9 +185,9 @@ afterward.</p>"
 (fty::deflist val_read_from-list :elt-type val_read_from :true-listp t)
 
 (defprod throwdata
-  :short "Exception data produced by a @(see s_throw) statement"
+  :short "Exception value and type name produced by a @(see s_throw) statement"
   ((val val-p)
-   (ty ty))
+   (ty identifier))
   :layout :list)
 
 
@@ -208,7 +208,7 @@ ev_normal @('res') field.</p>"
 functions. E.g., @(see eval_expr) produces an eval_result where @('res') is an
 @(see expr_result); @(see eval_binop) produces an eval_result where @('res') is
 a @(see val).")
-  (:ev_throwing ((throwdata maybe-throwdata "Exception value and type; if empty, this must be a re-throw inside a catcher.")
+  (:ev_throwing ((throwdata maybe-throwdata "Exception value and type name; if empty, this must be a re-throw inside a catcher.")
                  (env env "Environment resulting from evaluation up until the exception was thrown.")
                  (backtrace))
    :short "Result when an exception was thrown. May be caught by an @(see s_try) statement.")

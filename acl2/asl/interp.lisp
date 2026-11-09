@@ -1236,28 +1236,17 @@ evaluates the rest of the bindings/body."
   :short "@(csee B*) binder: see @(see patbind-evs)")
 
 
-(define same_named_type ((x ty-p) (y ty-p))
-  (b* (((ty x))
-       ((ty y)))
-    (type_desc-case x.desc
-      :t_named (type_desc-case y.desc
-                 :t_named (equal x.desc.name y.desc.name)
-                 :otherwise nil)
-      :otherwise nil)))
-
-
 (fty::defoption maybe-catcher catcher)
 
 (define find_catcher ((tenv static_env_global-p)
-                      (ty ty-p)
+                      (ty identifier-p)
                       (catchers catcherlist-p))
-  :short "Looks for an element of @('catchers') that accepts an exception of type
-@('ty'); that is, @('ty') must be a subtype (see @(see subtypes)) of the type
-accepted by the catcher."
+  :short "Looks for an element of @('catchers') whose exception type name
+matches @('ty')."
   :returns (catcher maybe-catcher-p)
   (b* (((when (atom catchers)) nil)
        ((catcher c) (car catchers))
-       ((when (same_named_type ty c.ty))
+       ((when (equal (identifier-fix ty) c.ty))
         (catcher-fix c)))
     (find_catcher tenv ty (cdr catchers)))
   ///

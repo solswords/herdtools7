@@ -487,10 +487,9 @@ a bitvector slice"
      :short "Repeat-until loop statement. Body is evaluated once, then
  repeatedly until the test is true.")
     (:s_throw ((val expr)
-               (ty maybe-ty))
-     :short "Throw statement. @('val') gives the exception data to be thrown. If not
-present, this is a rethrow -- i.e. throw the same exception that was previously
-thrown within a catcher block.")
+               (ty maybe-identifier))
+     :short "Throw statement. @('val') gives the exception data and @('ty') gives
+the exception type name, or NIL before type-checking.")
     (:s_try ((body stmt)
              (catchers catcherlist)
              (otherwise maybe-stmt))
@@ -519,9 +518,9 @@ the optional @('otherwise') block.")
     :measure (acl2::two-nats-measure (acl2-count x) 12))
 
   (defprod catcher ((name maybe-identifier)
-                    (ty ty)
+                    (ty identifier)
                     (stmt stmt))
-    :short "Catch block for a @(see s_try) statement"
+    :short "Catch block for a @(see s_try) statement; @('ty') is the exception type name"
     :layout :list
     :measure (acl2::two-nats-measure (acl2-count x) 12))
 

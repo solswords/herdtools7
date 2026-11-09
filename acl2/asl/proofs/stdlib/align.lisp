@@ -42,7 +42,8 @@
   :args (x size)
   :hyps (and (<= 0 x.val)
              (< 0 size.val))
-  :return-values ((v_int (* size.val (floor x.val size.val)))))
+  :return-values ((v_int (* size.val (floor x.val size.val))))
+  :enable (mod))
 
 (local (defthm ceiling-in-terms-of-floor
          (implies (and (<= 0 x)
