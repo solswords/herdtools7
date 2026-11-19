@@ -61,6 +61,10 @@ including in cases of runtime errors or uncaught exceptions.
 Testing
 -------
 
+The `compliance` subdirectory provides a Python/PyYAML harness for running the
+executable ASLRef compliance tests with ACL2. See
+[`compliance/README.md`](compliance/README.md) for setup, filtering, and results.
+
 Running `make` in the aslreftests subdirectory replicates the aslref
 regression tests using acl2asl. The output is a set of diffs showing
 what the output/status of each run was supposed to be versus what it
