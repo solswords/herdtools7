@@ -283,7 +283,47 @@
     (mv ins deps))
    (pairlis$ ins (pairlis$ (interp-st-collect-ctrex-values ins interp-st) deps))))
 
-
+#|
+#!fgl
+(skip-proofs
+ (define interp-st-cube-satisfiable ((config fgl-satlink-monolithic-sat-config-p)
+                                     (cube interp-st-bfr-listp)
+                                     (interp-st interp-st-bfrs-ok)
+                                     state)
+   :guard (bfr-mode-is :aignet (interp-st-bfr-mode))
+   :returns (mv status
+                new-interp-st
+                new-state)
+   :ignore-ok t
+   :irrelevant-formals-ok t
+   ;; :guard-debug t
+   :guard-hints (("goal" :in-theory (e/d (interp-st-bfrs-ok fgl::logicman->bfrstate) (not))))
+   (b* (((unless (bfr-mode-is :aignet (interp-st-bfr-mode)))
+         (mv :failed interp-st state))
+        ((fgl-satlink-monolithic-sat-config config)))
+     (stobj-let ((logicman (interp-st->logicman interp-st))
+                 (env$ (interp-st->ctrex-env interp-st)))
+                (ans env$ state)
+                (stobj-let ((aignet (logicman->aignet logicman)))
+                           (ans env$ state)
+                           (stobj-let ((bitarr (env$->bitarr env$)))
+                                      (ans bitarr state)
+                                      (b* ((satlink-config (fgl-satlink-config-wrapper config))
+                                          
+                                           ((unless config.transform)
+                                            (acl2::hintcontext
+                                             :no-xform
+                                             (b* (((mv status bitarr)
+                                                   (aignet::aignet-sat-check-cube cube satlink-config aignet bitarr)))
+                                               (mv status bitarr state))))
+                                           (transform-config (fgl-aignet-transforms-config-wrapper config))
+                                           ((acl2::hintcontext :xform)))
+                                        (aignet::aignet-transform-sat-check-cube
+                                         cube satlink-config transform-config aignet bitarr state :conjoin config.conjoin))
+                                      (mv ans env$ state))
+                           (mv ans env$ state))
+                (mv ans interp-st state)))))
+|#
 
 
 
