@@ -2,13 +2,14 @@
 ASL Standard Library ACL2 Correctness Proofs
 ============================================
 
-This directory contains ACL2 proofs about the behavior of ASL standard
-library definitions, located in this repository
-[HERDTOOLS7](github.com/herd/herdtools7) in asllib/libdir/stdlib*.asl, as
-interpreted by the ACL2 ASL interpreter (asllib/acl2/interp.lisp).
+This directory contains ACL2 proofs about the behavior of the ASL standard
+library in `asllib/libdir/stdlib*.asl`, as interpreted by the ACL2 ASL
+interpreter in `acl2/asl/interp.lisp`. The proofs cover ASL1 DEV and EAC2 or earlier,
+each with and without ASLRef primitives. All four variants include the ASLv0
+compatibility library.
 
 To run the proofs, first please follow the directions under
-"Installation" in asllib/acl2/README.md. Then you may run `make` in
+"Installation" in `acl2/asl/README.md`. Then you may run `make` in
 this directory to run the proofs.  Parallelism (e.g. `make -j 8`) can
 be helpful in speeding up this process.
 
@@ -22,8 +23,24 @@ rebuilt.
 Proofs may fail if ASL standard library functions change. If new
 standard library functions are added but the existing functions remain
 the same, the existing proofs should continue to work but a
-completeness check in `top.lisp` will then fail. Same if an existing
-proof is removed.
+completeness check in `top.lisp` will then fail. The check compares the
+subprograms in each variant's static environment with its proof table.
+
+Proof variants
+--------------
+
+One `def-asl-subprogram-stdlib` form generates theorems for all four variants.
+EAC2 and earlier use the base theorem name and the `-PRIM` suffix.
+DEV uses `-DEV` and `-PRIM-DEV`. Each variant uses its own parsed static
+environment and table of proven subprograms, dependencies, and recursion
+bounds. ACL2 can reuse an earlier variant's theorem when the relevant
+definitions and interpreter assignment semantics match.
+
+To add a revision, add it and its ASLRef revision flag to the Makefile, then
+register its two generated AST files and proof variants in `stdlib.lisp`.
+`defloop-stdlib` proves each loop under both sets of assignment semantics.
+Use `:static-env` on a standalone `defloop` if the proof needs
+revision-specific invariants or hints.
 
 Understanding What Is Proved
 ----------------------------
@@ -76,7 +93,8 @@ which prints the following (line numbers added for our reference):
 6.               '("LowestSetBitNZ" "Zeros-1" "IsZero" "LowestSetBit")
 7.               (GLOBAL-ENV->STATIC (ENV->GLOBAL ENV))
 8.               (STDLIB-STATIC-ENV))
-9.          T
+9.          (EQUAL (VERSION-EAC2-OR-BEFORE
+                     (GLOBAL-ENV->STATIC (ENV->GLOBAL ENV))) T)
 10.         (EQUAL (VAL-KIND N) :V_INT)
 11.         (EQUAL (VAL-KIND X) :V_BITVECTOR)
 12.         (EQUAL X.LEN N.VAL)
@@ -109,6 +127,7 @@ Line by line:
    and three supporting functions that match the definitions stored in
    `(stdlib-static-env)`, i.e., the static env resulting from parsing
    and typechecking an empty program
+9. The environment selects the assignment semantics for EAC2 and earlier.
 10. `n` is an integer value (required, as with the following two
     hypotheses, by the type signature of LowestSetBitNZ)
 11. `x` is a bitvector value
@@ -128,8 +147,8 @@ Line by line:
 
 Notes about this:
  * The environment here is a free variable, and all we assume about it
-   is that the listed subprogram definitions match those from the
-   parsed constant static environment from an empty program.
+   is that it has the expected assignment semantics and that the listed
+   subprogram definitions match those parsed from an empty program.
  * `n` and `x` are of a type `val` that is essentially our choice of
    representation for ASLRef's "native value". Its type definition is
    in "asllib/acl2/interp-types.lisp". It is a sum-of-products type;

@@ -250,6 +250,55 @@
                   (env-replace-static static-env (env-replace-stacksize stacksize env)))
            :hints(("Goal" :in-theory (e/d (env-replace-static env-replace-stacksize))))))
 
+  (local (defret read-prepared-lexpr-of-env-replace-stacksize
+           (equal (let ((env (env-replace-stacksize stacksize env))) <call>)
+                  res)
+           :hints (("Goal" :induct <call> :in-theory (enable read-prepared-lexpr)))
+           :fn read-prepared-lexpr))
+
+  (local (defthm env-replace-stacksize-of-env
+           (equal (env-replace-stacksize stacksize (env global local))
+                  (env (global-replace-stacksize stacksize global) local))
+           :hints (("Goal" :in-theory (enable env-replace-stacksize)))))
+
+  (local (defthm global-replace-stacksize-of-global-env
+           (equal (global-replace-stacksize stacksize (global-env static storage old-stacksize))
+                  (global-env static storage stacksize))
+           :hints (("Goal" :in-theory (enable global-replace-stacksize)))))
+
+  (local (define env-result-replace-stacksize ((stacksize pos-imap-p) (res env_eval_result-p))
+           (if (eval_result-case res :ev_normal)
+               (ev_normal (env-replace-stacksize stacksize (ev_normal->res res)))
+             res)))
+
+  (local (std::defret-mutual <fn>-of-env-replace-stacksize
+           (defret assign-prepared-lexpr-of-env-replace-stacksize
+             (equal (let ((env (env-replace-stacksize stacksize env))) <call>)
+                    (env-result-replace-stacksize stacksize res))
+             :fn assign-prepared-lexpr)
+           (defret assign-prepared-lexpr-list-of-env-replace-stacksize
+             (equal (let ((env (env-replace-stacksize stacksize env))) <call>)
+                    (env-result-replace-stacksize stacksize res))
+             :fn assign-prepared-lexpr-list)
+           :hints (("Goal" :in-theory (enable env-result-replace-stacksize
+                                             assign-prepared-lexpr assign-prepared-lexpr-list)))
+           :mutual-recursion assign-prepared-lexpr))
+
+  (local (defthm assign-prepared-lexpr-of-rebuilt-env
+           (equal (assign-prepared-lexpr
+                   (env (global-env (global-env->static (env->global env))
+                                    (global-env->storage (env->global env))
+                                    stacksize)
+                        (env->local env))
+                   lx v)
+                  (env-result-replace-stacksize stacksize (assign-prepared-lexpr env lx v)))
+           :hints (("Goal"
+                    :use assign-prepared-lexpr-of-env-replace-stacksize
+                    :in-theory (e/d (env-replace-stacksize global-replace-stacksize)
+                                    (assign-prepared-lexpr-of-env-replace-stacksize))))))
+
+  (local (in-theory (enable env-result-replace-stacksize)))
+
   ;; (local (defthm env-of-global-replace-static
   ;;          (equal (env (global-replace-static static-env global) local)
   ;;                 (env-replace-static static-env (env global local)))

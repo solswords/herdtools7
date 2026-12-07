@@ -245,6 +245,36 @@ ev_normal), the @('res') field is of the given type.")
                 (,pred x)))))
 
 
+(deftypes prepared-lexpr
+  (deftagsum prepared-lexpr_desc
+    :short "Assignment target with evaluated indices and slices."
+    (:prle_discard ())
+    (:prle_var ((name identifier)))
+    (:prle_slice ((base prepared-lexpr)
+                  (slices intpairlist)))
+    (:prle_setarray ((base prepared-lexpr)
+                     (index val)))
+    (:prle_setfield ((base prepared-lexpr)
+                     (field identifier)))
+    (:prle_setfields ((base prepared-lexpr)
+                      (fields identifierlist)
+                      (pairs intpairlist)))
+    (:prle_setcollectionfields ((base identifier)
+                                 (fields identifierlist)
+                                 (pairs intpairlist)))
+    (:prle_destructuring ((elts prepared-lexpr-list)))
+    :base-case-override :prle_discard
+    :measure (acl2::two-nats-measure (acl2-count x) 10))
+
+  (defprod prepared-lexpr ((desc prepared-lexpr_desc)
+                           (pos_start posn))
+    :short "Prepared assignment target with its source position."
+    :layout :alist
+    :measure (acl2::two-nats-measure (acl2-count x) 11))
+
+  (deflist prepared-lexpr-list :elt-type prepared-lexpr :true-listp t
+    :measure (acl2::two-nats-measure (acl2-count x) 12)))
+
 (defprod intpair/env
   :short "Result of evaluating a bitvector slice -- see @(see eval_slice)"
   ((pair intpair-p)

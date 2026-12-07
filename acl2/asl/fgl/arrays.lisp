@@ -159,6 +159,19 @@
              :in-theory (acl2::e/d* (v_array-nth v_array-len fgl::conditionalize1 fgl::conditionalize2)
                                     (asl-*t-equals-original-rules)))))
 
+  (fgl::def-fgl-rewrite read-array-element-in-terms-of-v_array-nth
+    (equal (read-array-element array index pos)
+           (if (val-case array :v_array)
+               (if (and (<= 0 (lifix index))
+                        (fgl-mark 'idxv-less-than-len
+                                  (< (lifix index) (v_array-len array))))
+                   (ev_normal (v_array-nth (lifix index) array))
+                 (ev_error "DE_BI: getarray index out of range" (lifix index)
+                           (list (posn-fix pos))))
+             (ev_error "getarray non-array value" (val-fix array)
+                       (list (posn-fix pos)))))
+    :hints (("Goal" :in-theory (enable read-array-element v_array-len v_array-nth))))
+
   (fgl::remove-fgl-rewrite v_array-nth)
 
   (fgl::def-fgl-rewrite v_array-nth-of-val-fix

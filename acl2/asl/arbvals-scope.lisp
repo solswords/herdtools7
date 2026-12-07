@@ -1150,6 +1150,12 @@
                                          (expr->desc (s_return->expr (stmt->desc s))))
                                         (call-arbaddr-offset (s_call->call (stmt->desc s)))
                                         (call-arbaddr-offset-aux (s_call->call (stmt->desc s)))))))))
+              ((:fnname prepare_lexpr-*a)
+               (:add-keyword
+                :hints ((and stable-under-simplificationp
+                             '(:expand ((lexpr-arbaddr-offset lx)
+                                        (lexpr-arbaddr-offset-aux lx)
+                                        (lexpr_desc-arbaddr-offset (lexpr->desc lx))))))))
               ((:fnname eval_lexpr-*a)
                (:add-keyword
                 :hints ((and stable-under-simplificationp
@@ -1186,6 +1192,7 @@
                         (:fnname eval_catchers-*a)
                         (:fnname eval_stmt-*a)
                         (:fnname eval_lexpr-*a)
+                        (:fnname prepare_lexpr-*a)
                         (:fnname eval_call-*a)
                         (:fnname eval_pattern-*a)
                         (:fnname resolve-ty-*a)

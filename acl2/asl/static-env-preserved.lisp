@@ -289,6 +289,20 @@
 
 (local (include-book "centaur/vl/util/default-hints" :dir :system))
 
+(std::defret-mutual <fn>-static-env-preserved
+  (defret assign-prepared-lexpr-static-env-preserved
+    (implies (eval_result-case res :ev_normal)
+             (equal (global-env->static (env->global (ev_normal->res res)))
+                    (global-env->static (env->global env))))
+    :fn assign-prepared-lexpr)
+  (defret assign-prepared-lexpr-list-static-env-preserved
+    (implies (eval_result-case res :ev_normal)
+             (equal (global-env->static (env->global (ev_normal->res res)))
+                    (global-env->static (env->global env))))
+    :fn assign-prepared-lexpr-list)
+  :hints (("Goal" :in-theory (enable assign-prepared-lexpr assign-prepared-lexpr-list)))
+  :mutual-recursion assign-prepared-lexpr)
+
 (progn 
   (defconst *static-env-preserved-form*
     '(std::defret-mutual-generate <fn>-static-env-preserved

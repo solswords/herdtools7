@@ -33,6 +33,9 @@
 
 (local (std::add-default-post-define-hook :fix))
 
+(fty::deffixequiv version-eac2-or-before
+  :hints (("Goal" :in-theory (enable version-eac2-or-before))))
+
 (define global-replace-static ((static static_env_global-p)
                                (global global-env-p))
   :returns (new-global global-env-p)
@@ -500,6 +503,30 @@ the static env as a separate, read-only argument."
   :hints(("Goal" :in-theory (enable <fn>)))
   :fn env-find-global)
 
+
+(local (defret env-find-of-env-replace-static
+         (equal (let ((env (env-replace-static static env))) <call>) res)
+         :hints (("Goal" :in-theory (enable env-find)))
+         :fn env-find))
+
+(defret read-prepared-lexpr-of-env-replace-static
+  (equal (let ((env (env-replace-static static env))) <call>)
+         res)
+  :hints (("Goal" :induct <call> :in-theory (enable read-prepared-lexpr)))
+  :fn read-prepared-lexpr)
+
+(std::defret-mutual <fn>-of-env-replace-static
+  (defret assign-prepared-lexpr-of-env-replace-static
+    (equal (let ((env (env-replace-static static env))) <call>)
+           (env_eval_result-replace-static static res))
+    :fn assign-prepared-lexpr)
+  (defret assign-prepared-lexpr-list-of-env-replace-static
+    (equal (let ((env (env-replace-static static env))) <call>)
+           (env_eval_result-replace-static static res))
+    :fn assign-prepared-lexpr-list)
+  :hints (("Goal" :in-theory (enable env_eval_result-replace-static
+                                     assign-prepared-lexpr assign-prepared-lexpr-list)))
+  :mutual-recursion assign-prepared-lexpr)
 
 (defthm eval_limit-*staticro-mv-nths
   (let ((res (eval_limit-*staticro env limit)))

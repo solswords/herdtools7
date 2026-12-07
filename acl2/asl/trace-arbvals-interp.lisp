@@ -51,6 +51,8 @@
                                      (exprlist-arbaddr-offset 2)
                                      (exprlist-arbaddr-offset 3))
     (eval_subprogram-+t              )
+    (prepare_lexpr-+t                 (lexpr-arbaddr-offset 1))
+    (prepare_lexpr_list-+t            (lexprlist-arbaddr-offset 1))
     (eval_lexpr-+t                   (lexpr-arbaddr-offset 1))
     (eval_lexpr_list-+t              (lexprlist-arbaddr-offset 1))
     (eval_limit-+t                   (maybe-expr-arbaddr-offset 1))

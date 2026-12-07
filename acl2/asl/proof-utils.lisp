@@ -276,6 +276,7 @@
             <user-bindings>)
          (implies (and <local-var-hyps>
                        ;; <measure-hyps>
+                       <version-hyp>
                        <invariants>
                        ;; (no-duplicatesp-equal (acl2::alist-keys (car env.local.storage)))
                        )
@@ -303,6 +304,7 @@
             <user-bindings>)
          (implies (and <local-var-hyps>
                        ;; <measure-hyps>
+                       <version-hyp>
                        <invariants>
                        ;; (no-duplicatesp-equal (acl2::alist-keys (car env.local.storage)))
                        )
@@ -324,6 +326,7 @@
             <user-bindings>)
          (implies (and <local-var-hyps>
                        ;; <measure-hyps>
+                       <version-hyp>
                        <invariants>
                        <termination-invariants>
                        ;; (no-duplicatesp-equal (acl2::alist-keys (car env.local.storage)))
@@ -476,6 +479,9 @@
                   (<looptype> . ,looptype)
                   (<fn> . ,function)
                   (<static-env> . ,static-env)
+                  (<version-hyp> . (equal (version-eac2-or-before
+                                           (global-env->static (env->global env)))
+                                          ,(version-eac2-or-before static-env-val)))
                   (<invariants> . ,invariants)
                   (<termination-invariants> . ,termination-invariants)
                   (<concl> . ,normal-concl))
@@ -834,6 +840,7 @@ as follows, more or less following the above made-up example:</p>
          (implies (and (subprograms-match '<subprograms>
                                           (global-env->static (env->global env))
                                           <static-env>)
+                       <version-hyp>
                        <hyps>)
                   (b* (((mv res new-orac) (eval_subprogram
                                            env <fn>
@@ -855,6 +862,7 @@ as follows, more or less following the above made-up example:</p>
          (implies (and (subprograms-match '<subprograms>
                                           (global-env->static (env->global env))
                                           <static-env>)
+                       <version-hyp>
                        <hyps>)
                   (b* (((mv res ?new-orac) (eval_subprogram
                                            env <fn>
@@ -875,6 +883,7 @@ as follows, more or less following the above made-up example:</p>
          (implies (and (subprograms-match '<subprograms>
                                           (global-env->static (env->global env))
                                           <static-env>)
+                       <version-hyp>
                        <hyps>
                        <measure-reqs>)
                   (b* (((mv res ?new-orac) (eval_subprogram
@@ -1016,6 +1025,7 @@ as follows, more or less following the above made-up example:</p>
          throwing-res
 
          bindings
+         table-name
          (static-env '(stdlib-static-env)))
         args)
 
@@ -1058,9 +1068,10 @@ as follows, more or less following the above made-up example:</p>
 
        
        (direct-subprograms (collect-direct-subprograms f.body nil))
-       (table-name (if (equal static-env '(stdlib-static-env))
-                       'asl-subprogram-table
-                     'asl-prim-subprogram-table))
+       (table-name (or table-name
+                       (if (equal static-env '(stdlib-static-env))
+                           'asl-subprogram-table
+                         'asl-prim-subprogram-table)))
        (table  (table-alist table-name (w state)))
        (subprograms (cons function (collect-transitive-subprograms direct-subprograms table nil)))
 
@@ -1118,6 +1129,9 @@ as follows, more or less following the above made-up example:</p>
                            (<subprograms> . ,subprograms)
                            (<direct-subprograms> . ,direct-subprograms)
                            (<static-env> . ,static-env)
+                           (<version-hyp> . (equal (version-eac2-or-before
+                                                    (global-env->static (env->global env)))
+                                                   ,(version-eac2-or-before static-env-val)))
                            (<measure-reqs> . ,measure-reqs)
                            (<fn> . ,function)
                            (<clk-expr> . ,clk-val)
@@ -1149,89 +1163,11 @@ as follows, more or less following the above made-up example:</p>
        (make-event (def-asl-subprogram-fn ',name ',args state)))))
 
 
-(defun assoc-keyword-permissive (k args)
-  (if (atom args)
-      nil
-    (cond ((eq k (car args)) args)
-          ((keywordp (car args)) (assoc-keyword-permissive k (cddr args)))
-          (t (assoc-keyword-permissive k (cdr args))))))
-
-(defun remove-keys-permissive (keys args)
-  (if (atom args)
-      nil
-    (cond ((member-eq (car args) keys) (cddr args))
-          ((keywordp (car args)) (list* (car args) (cadr args)
-                                        (remove-keys-permissive keys (cddr args))))
-          (t (cons (car args) (remove-keys-permissive keys (cddr args)))))))
-
-(define def-asl-subprogram-stdlib-fn (name args state)
-  ;; Wraps def-asl-subprogram. Checks whether we need to do a separate proof
-  ;; for the stdlib version with and without primitives.
-  (b* (((acl2::er (cons & static-env-val))
-        (acl2::simple-translate-and-eval '(stdlib-static-env) nil nil
-                                         (msg "static env ~x0" '(stdlib-static-env))
-                                         'def-asl-subprogram (w state) state t))
-       ((acl2::er (cons & prim-static-env-val))
-        (acl2::simple-translate-and-eval '(stdlib-prim-static-env) nil nil
-                                         (msg "static env ~x0" '(stdlib-prim-static-env))
-                                         'def-asl-subprogram (w state) state t))
-       (function (cadr (assoc-keyword-permissive :function args)))
-       ;; (fn-struct-prim (cdr (hons-assoc-equal function
-       ;;                                        (static_env_global->subprograms prim-static-env-val))))
-       ;; ((func-ses fn-struct-prim))
-       ;; ((func pf) fn-struct-prim.fn)
-       ;; ((unless (subprogram_body-case pf.body :sb_asl))
-       ;;  ;; The function is a primitive in the primitive static-env, so only do
-       ;;  ;; a proof for the non-primitive version.
-       ;;  (def-asl-subprogram-fn name args state))
-       (fn-struct (cdr (hons-assoc-equal function
-                                         (static_env_global->subprograms static-env-val))))
-       ((func-ses fn-struct))
-       ((func f) fn-struct.fn)
-       (direct-subprograms (collect-direct-subprograms f.body nil))
-       (table  (table-alist 'asl-subprogram-table (w state)))
-       (subprograms (cons function (collect-transitive-subprograms direct-subprograms table nil)))
-       (same-in-both-static-envs (subprograms-match subprograms prim-static-env-val static-env-val))
-       (name-prim (intern-in-package-of-symbol (concatenate 'string (symbol-name name) "-PRIM") name))
-       (name-terminates (intern-in-package-of-symbol (concatenate 'string (symbol-name name) "-TERMINATES") name))
-       ((er thms1) (def-asl-subprogram-fn name args state))
-       ;; If same-in-both-static-envs, then we can use the theorem about the
-       ;; non-primitive version to prove the primitive one.
-       (prim-args (list* :static-env '(stdlib-prim-static-env) args))
-       (prim-args (if same-in-both-static-envs
-                      (list* :no-expand-hint t
-                             :hints `(("goal" 
-                                       :in-theory (enable ,name ,name-terminates)))
-                             (remove-keys-permissive
-                              '(:hints :no-expand-hint :enable :disable) prim-args))
-                    prim-args))
-       ((er thms2) (def-asl-subprogram-fn name-prim prim-args state)))
-    (value `(progn (encapsulate nil ,thms1) (encapsulate nil ,thms2)))))
-
-(defmacro def-asl-subprogram-stdlib (name &rest args)
-  (let* ((prepwork (cadr (assoc-keyword :prepwork args))))
-    `(defsection ,name
-       ,@prepwork
-       (make-event (def-asl-subprogram-stdlib-fn ',name ',args state)))))
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 (acl2::def-ruleset! asl-code-proof-enables
   '(check_recurse_limit
+    assign-prepared-lexpr
+    assign-prepared-lexpr-list
+    read-prepared-lexpr
     declare_local_identifiers
     declare_local_identifier
     remove_local_identifier

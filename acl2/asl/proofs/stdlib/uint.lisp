@@ -36,7 +36,7 @@
                            bitops::part-select)))
 
 
-(defloop uint-loop
+(defloop-stdlib uint-loop
   :function "UInt"
   :looptype :s_for
   :local-vars (((v_bitvector x) "__stdlib_local_x")

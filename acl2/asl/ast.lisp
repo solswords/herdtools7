@@ -646,6 +646,9 @@ by name.</p>")
 (fty::defmap identifierlist-imap :key-type identifier :val-type identifierlist :true-listp t)
 (fty::defmap expr-imap :key-type identifier :val-type expr :true-listp t)
 
+(defenum asl1-revision-p (:dev :eac1 :eac2)
+  :short "ASL1 revision selected when typechecking the program.")
+
 (defprod static_env_global
   :short "Static environment for ASL"
   :long "<p>This contains basically everything important about the ASL program that
@@ -661,8 +664,13 @@ exception.</p>"
    (storage_types ty-global_decl_keyword-imap "Maps global variable names to their types and declaration keywords")
    (subprograms func-ses-imap "Maps function names to their definitions -- used in @(see eval_subprogram)")
    (overloaded_subprograms identifierlist-imap)
-   (expr_equiv expr-imap))
+   (expr_equiv expr-imap)
+   (asl1_revision asl1-revision-p "ASL1 revision used for dynamic semantics"))
   :layout :alist)
+
+(define version-eac2-or-before ((static static_env_global-p))
+  :returns (olderp booleanp)
+  (not (eq (static_env_global->asl1_revision static) :dev)))
 
 (defprod static_env_local
   :short "Local static env -- not used"

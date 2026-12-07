@@ -37,7 +37,7 @@
 
 
 
-(defloop floorpow2-loop
+(defloop-stdlib floorpow2-loop
   :function "FloorPow2"
   :looptype :s_while
   :local-vars (((v_int x) "__stdlib_local_x")

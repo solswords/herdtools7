@@ -294,6 +294,20 @@
 
 (local (in-theory (enable env-pop-stack env-push-stack)))
 
+(std::defret-mutual <fn>-stack-preserved
+  (defret assign-prepared-lexpr-stack-preserved
+    (implies (eval_result-case res :ev_normal)
+             (equal (global-env->stack_size (env->global (ev_normal->res res)))
+                    (global-env->stack_size (env->global env))))
+    :fn assign-prepared-lexpr)
+  (defret assign-prepared-lexpr-list-stack-preserved
+    (implies (eval_result-case res :ev_normal)
+             (equal (global-env->stack_size (env->global (ev_normal->res res)))
+                    (global-env->stack_size (env->global env))))
+    :fn assign-prepared-lexpr-list)
+  :hints (("Goal" :in-theory (enable assign-prepared-lexpr assign-prepared-lexpr-list)))
+  :mutual-recursion assign-prepared-lexpr)
+
 (progn 
   (defconst *stack-preserved-form*
     '(std::defret-mutual-generate <fn>-stack-preserved

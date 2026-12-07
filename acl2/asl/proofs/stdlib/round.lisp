@@ -64,7 +64,7 @@
 
 
 
-(defloop roundtowardszero-loop
+(defloop-stdlib roundtowardszero-loop
   :function "RoundTowardsZero"
   :looptype :s_for
   :index-var i

@@ -505,7 +505,12 @@ module Make (Conf : PrinterConf) = struct
   let of_ses (x : SideEffect.SES.t) =
     of_list_map of_side_effect (SideEffect.SES.to_side_effect_list x)
 
-  let of_static_env_global (x : StaticEnv.global) =
+  let of_asl1_revision = function
+    | EAC1 -> key "EAC1"
+    | EAC2 -> key "EAC2"
+    | DEV -> key "DEV"
+
+  let of_static_env_global ~asl1_revision (x : StaticEnv.global) =
     aslsym_alist
       [
         ( "DECLARED_TYPES",
@@ -523,6 +528,7 @@ module Make (Conf : PrinterConf) = struct
             x.subprograms );
         ("OVERLOADED_SUBPROGRAMS", of_imap of_iset x.overloaded_subprograms);
         ("EXPR_EQUIV", of_imap of_expr x.expr_equiv);
+        ("ASL1_REVISION", of_asl1_revision asl1_revision);
       ]
 
   let of_static_env_local (x : StaticEnv.local) =
@@ -536,10 +542,10 @@ module Make (Conf : PrinterConf) = struct
         ("RETURN_TYPE", of_option of_ty x.return_type);
       ]
 
-  let of_static_env (x : StaticEnv.env) =
+  let of_static_env ~asl1_revision (x : StaticEnv.env) =
     aslsym_alist
       [
-        ("GLOBAL", of_static_env_global x.global);
+        ("GLOBAL", of_static_env_global ~asl1_revision x.global);
         ("LOCAL", of_static_env_local x.local);
       ]
 end

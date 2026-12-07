@@ -39,20 +39,22 @@
 
 ;; Make sure there's a theorem for every stdlib function.
 
-(assert-event
- (or
-  (equal (mergesort
-          (acl2::alist-keys (table-alist 'asl-subprogram-table (w state))))
-         (mergesort
-          (acl2::alist-keys
-           (static_env_global->subprograms (stdlib-static-env)))))
-  (cw "~%########################################################~%")
-  (cw "## COMPLETION CHECK FAILED                            ##~%")
-  (cw "## A routine has been added or removed to/from stdlib.##~%")
-  (cw "## Proofs need adjustments                            ##~%")
-  (cw "########################################################"))
-  )
+(local
+ (defun check-stdlib-coverage (variants state)
+   (declare (xargs :mode :program :stobjs state))
+   (b* (((when (endp variants)) (value '(value-triple :invisible)))
+        ((list env-fn table &) (car variants))
+        ((er env) (stdlib-proof-environment env-fn state))
+        (expected (mergesort (acl2::alist-keys (static_env_global->subprograms env))))
+        (proved (mergesort (acl2::alist-keys (table-alist table (w state)))))
+        ((unless (equal expected proved))
+         (er soft 'check-stdlib-coverage
+             "Incomplete stdlib proofs for ~x0. Missing: ~x1. Extra: ~x2."
+             env-fn (set-difference-equal expected proved)
+             (set-difference-equal proved expected))))
+     (check-stdlib-coverage (cdr variants) state))))
 
+(make-event (check-stdlib-coverage *stdlib-proof-variants* state))
 
 (local
  (defun my-get-thm (name state)
@@ -186,6 +188,16 @@
 
 
 
+(local
+ (defun stdlib-trace-proof-events (variants)
+   (declare (xargs :mode :program))
+   (if (endp variants)
+       nil
+     (cons `(progn
+              (local (in-theory (theory 'pre)))
+              (def-stdlib-trace-thms ,(cadar variants)))
+           (stdlib-trace-proof-events (cdr variants))))))
+
 (encapsulate nil
   (local (defthm equal-of-hides
          (equal (equal (ev_error->backtrace (hide x))
@@ -197,9 +209,6 @@
   
   (local (deftheory pre (current-theory :here)))
 
-  (def-stdlib-trace-thms asl-subprogram-table)
-
-  (local (in-theory (theory 'pre)))
-  
-  (def-stdlib-trace-thms asl-prim-subprogram-table))
-
+  (make-event
+   (cons 'progn
+         (stdlib-trace-proof-events *stdlib-proof-variants*))))

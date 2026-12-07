@@ -59,7 +59,7 @@
                            expt)))
 
 
-(defloop floorlog2-loop
+(defloop-stdlib floorlog2-loop
   :function "FloorLog2"
   :looptype :s_while
   :local-vars (((v_int a)       "__stdlib_local_a")
@@ -135,7 +135,7 @@
 
 
 
-(defloop ceillog2-loop
+(defloop-stdlib ceillog2-loop
   :function "CeilLog2"
   :looptype :s_while
   :local-vars (((v_int a)       "__stdlib_local_a")

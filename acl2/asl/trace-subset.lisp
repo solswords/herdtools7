@@ -23,6 +23,7 @@
 (in-package "ASL")
 
 (include-book "trace-free")
+(local (include-book "trace-aborts"))
 (local (include-book "std/lists/sets" :dir :system))
 (local (std::add-default-post-define-hook :fix))
 
@@ -2550,6 +2551,11 @@ asl-interpreter-mutual-recursion-*t) for overview."
                                               (:free (tracespec2) (TRACE-SUBSET-CALL-P (S_CALL->CALL (STMT->DESC S)))))))))
             ((:fnname eval_limit-*t)
              (:add-keyword :hints ('(:expand ((:free (tracespec2) (TRACE-SUBSET-MAYBE-EXPR-P X)))))))
+            ((:fnname prepare_lexpr_list-*t)
+             (:add-keyword :hints ('(:expand ((:free (tracespec2) (TRACE-SUBSET-lexprlist-p lx)))))))
+            ((:fnname prepare_lexpr-*t)
+             (:add-keyword :hints ('(:expand ((:free (tracespec2) (TRACE-SUBSET-lexpr-p lx))
+                                              (:free (tracespec2) (TRACE-SUBSET-lexpr_desc-p (lexpr->desc lx))))))))
             ((:fnname eval_lexpr_list-*t)
              (:add-keyword :hints ('(:expand ((:free (tracespec2) (TRACE-SUBSET-lexprlist-p lx)))))))
             ((:fnname eval_lexpr-*t)

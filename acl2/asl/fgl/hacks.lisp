@@ -78,6 +78,7 @@
     (IMPLIES (AND (SUBPROGRAMS-MATCH '("AlignDownP2" "Zeros-1")
                                      (GLOBAL-ENV->STATIC (ENV->GLOBAL ENV))
                                      (STDLIB-prim-STATIC-ENV))
+                  (version-eac2-or-before (global-env->static (env->global env)))
                   (< 0 N.VAL)
                   (EQUAL (VAL-KIND N) :V_INT)
                   (EQUAL (VAL-KIND X) :V_BITVECTOR)
@@ -148,6 +149,7 @@
     (IMPLIES (AND (SUBPROGRAMS-MATCH '("AlignDownP2" "Zeros-1")
                                      static-env
                                      (STDLIB-prim-STATIC-ENV))
+                  (version-eac2-or-before static-env)
                   (not (find-call-tracespec "AlignDownP2" pos tracespec))
                   (trace-free-fnname-p "AlignDownP2")
                   (trace-free-ty-timeframe-imap-p (static_env_global->declared_types static-env))
@@ -317,6 +319,7 @@
     (IMPLIES (AND (SUBPROGRAMS-MATCH '("ILog2" "Abs")
                                      static-env
                                      (STDLIB-prim-STATIC-ENV))
+                  (version-eac2-or-before static-env)
                   (not (find-call-tracespec "ILog2" pos tracespec))
                   (trace-free-fnname-p "ILog2")
                   (trace-free-ty-timeframe-imap-p (static_env_global->declared_types static-env))
@@ -365,6 +368,7 @@
     (IMPLIES (AND (SUBPROGRAMS-MATCH '("SqrtRounded" "Abs" "ILog2")
                                      static-env
                                      (STDLIB-prim-STATIC-ENV))
+                  (version-eac2-or-before static-env)
                   (not (find-call-tracespec "SqrtRounded" pos tracespec))
                   (trace-free-fnname-p "SqrtRounded")
                   (trace-free-ty-timeframe-imap-p
@@ -419,6 +423,7 @@
     (IMPLIES (AND (SUBPROGRAMS-MATCH '("RoundDown" );;"Abs" "ILog2"
                                      static-env
                                      (STDLIB-prim-STATIC-ENV))
+                  (version-eac2-or-before static-env)
                   (not (find-call-tracespec "RoundDown" pos tracespec))
                   (trace-free-fnname-p "RoundDown")
                   (trace-free-ty-timeframe-imap-p
@@ -472,6 +477,7 @@
     (IMPLIES (AND (SUBPROGRAMS-MATCH '("RoundUp") ;; RoundTowardsZero Real
                                      static-env
                                      (STDLIB-prim-STATIC-ENV))
+                  (version-eac2-or-before static-env)
                   (not (find-call-tracespec "RoundUp" pos tracespec))
                   (trace-free-fnname-p "RoundUp")
                   (trace-free-ty-timeframe-imap-p

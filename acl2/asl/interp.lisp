@@ -887,7 +887,10 @@ function shouldn't be called.</p>"
        ((list val-case a0 a1 a2) args))
 
       (("Real" nil (:v_int))       (ev_normal (list (v_real a0.val))))
-      (("SInt" (-) (:v_bitvector)) (ev_normal (list (v_int (logext (acl2::pos-fix a0.len) a0.val)))))
+      (("SInt" (-) (:v_bitvector))
+       (if (zp a0.len)
+           (ev_error "DE_DAF: SInt requires a nonzero bitvector width" nil nil)
+         (ev_normal (list (v_int (logext (acl2::pos-fix a0.len) a0.val))))))
       (("UInt" (-) (:v_bitvector)) (ev_normal (list (v_int a0.val))))
       (("RoundUp" nil (:v_real))   (ev_normal (list (v_int (ceiling a0.val 1)))))
       (("RoundDown" nil (:v_real)) (ev_normal (list (v_int (floor a0.val 1)))))
@@ -1386,6 +1389,192 @@ it is an error or throwing, then we return that error/thowing result and the
 
 (defmacro evtailcall (x) x)
 
+
+(def-eval_result prepared-lexpr-result-p prepared-lexpr-p)
+(def-eval_result prepared-lexpr-list-result-p prepared-lexpr-list-p)
+
+(define read-array-element ((array val-p) (index integerp) (pos posn-p))
+  :returns (res val_result-p)
+  (val-case array
+    :v_array (if (and (<= 0 (lifix index)) (< (lifix index) (len array.arr)))
+                 (ev_normal (nth index array.arr))
+               (ev_error "DE_BI: getarray index out of range" (lifix index)
+                         (list (posn-fix pos))))
+    :otherwise (ev_error "getarray non-array value" (val-fix array)
+                         (list (posn-fix pos))))
+  ///
+  (defret <fn>-does-not-throw
+    (not (equal (eval_result-kind res) :ev_throwing))))
+
+(define read-prepared-slices ((ranges intpairlist-p) (src val-p) (pos posn-p))
+  :returns (res val_result-p)
+  (b* (((mv width bits)
+        (val-case src
+          :v_int (mv nil src.val)
+          :v_bitvector (mv src.len src.val)
+          :otherwise (mv nil nil)))
+       ((unless (integerp bits))
+        (ev_error "Slice base is not an integer or bitvector" (val-fix src)
+                  (list (posn-fix pos))))
+       ((ev &) (check-bad-slices width ranges))
+       ((intpair res) (slices_sub bits ranges)))
+    (ev_normal (v_bitvector res.first (loghead res.first res.second)))))
+
+(encapsulate nil
+(local (defthm check-bad-slices-does-not-throw
+         (not (equal (eval_result-kind (check-bad-slices width slices)) :ev_throwing))
+         :hints (("Goal" :induct (check-bad-slices width slices)
+                  :in-theory (enable check-bad-slices)))))
+
+(local (defthm map-get_field!-does-not-throw
+         (not (equal (eval_result-kind (map-get_field! fields rec)) :ev_throwing))
+         :hints (("Goal" :induct (map-get_field! fields rec)
+                  :in-theory (enable map-get_field! get_field!)))))
+
+(local (defthm concat_bitvectors-does-not-throw
+         (not (equal (eval_result-kind (concat_bitvectors vals)) :ev_throwing))
+         :hints (("Goal" :induct (concat_bitvectors vals)
+                  :in-theory (enable concat_bitvectors)))))
+
+(local (defthm check_non_overlapping_slices-1-does-not-throw
+         (not (equal (eval_result-kind (check_non_overlapping_slices-1 x y)) :ev_throwing))
+         :hints (("Goal" :induct (check_non_overlapping_slices-1 x y)
+                  :in-theory (enable check_non_overlapping_slices-1 check_two_ranges_non_overlapping)))))
+
+(local (defthm check_non_overlapping_slices-does-not-throw
+         (not (equal (eval_result-kind (check_non_overlapping_slices x)) :ev_throwing))
+         :hints (("Goal" :induct (check_non_overlapping_slices x)
+                  :in-theory (enable check_non_overlapping_slices)))))
+
+(local (defthm bitvec_fields_to_record!-does-not-throw
+         (not (equal (eval_result-kind (bitvec_fields_to_record! fields slices rec bv width)) :ev_throwing))
+         :hints (("Goal" :induct (bitvec_fields_to_record! fields slices rec bv width)
+                  :in-theory (enable bitvec_fields_to_record!)))))
+
+(define read-prepared-lexpr ((env env-p) (lx prepared-lexpr-p))
+  :returns (res val_result-p)
+  :measure (prepared-lexpr-count lx)
+  :verify-guards nil
+  (b* ((pos (prepared-lexpr->pos_start lx))
+       (desc (prepared-lexpr->desc lx)))
+    (prepared-lexpr_desc-case desc
+      :prle_var
+      (b* ((look (env-find desc.name env)))
+        (env_result-case look
+          :lk_local (ev_normal look.val)
+          :lk_global (ev_normal look.val)
+          :lk_notfound (ev_error "Variable not found" desc.name (list pos))))
+      :prle_slice
+      (b* (((ev base) (read-prepared-lexpr env desc.base)))
+        (read-prepared-slices desc.slices base pos))
+      :prle_setarray
+      (b* (((ev base) (read-prepared-lexpr env desc.base))
+           ((ev index) (v_to_int desc.index)))
+        (read-array-element base index pos))
+      :prle_setfield
+      (b* (((ev base) (read-prepared-lexpr env desc.base)))
+        (get_field desc.field base))
+      :prle_setfields
+      (b* (((ev base) (read-prepared-lexpr env desc.base))
+           ((ev fields) (map-get_field desc.fields base)))
+        (concat_bitvectors fields))
+      :prle_setcollectionfields
+      (b* (((ev base) (env-find-global desc.base env))
+           ((ev fields) (map-get_field desc.fields base)))
+        (concat_bitvectors fields))
+      :otherwise (ev_error "Invalid assignment base" (prepared-lexpr-fix lx) nil)))
+  ///
+  (verify-guards read-prepared-lexpr)
+  (defret <fn>-does-not-throw
+    (not (equal (eval_result-kind res) :ev_throwing))
+    :hints (("Goal" :induct <call>
+             :in-theory (enable read-array-element read-prepared-slices
+                                env-find-global v_to_int
+                                get_field get_field! map-get_field)))))
+
+(defines assign-prepared-lexpr
+  :flag-local nil
+  :short "Apply prepared targets using the environment current at each write."
+  (define assign-prepared-lexpr ((env env-p) (lx prepared-lexpr-p) (v val-p))
+    :returns (res env_eval_result-p)
+    :measure (prepared-lexpr-count lx)
+    (b* ((pos (prepared-lexpr->pos_start lx))
+         (desc (prepared-lexpr->desc lx)))
+      (prepared-lexpr_desc-case desc
+        :prle_discard (ev_normal (env-fix env))
+        :prle_var
+        (b* ((assigned (env-assign desc.name v env)))
+          (env_result-case assigned
+            :lk_local (ev_normal assigned.val)
+            :lk_global (ev_normal assigned.val)
+            :lk_notfound (ev_error "assign to undeclared variable" desc.name (list pos))))
+        :prle_slice
+        (b* (((ev base) (read-prepared-lexpr env desc.base))
+             (storage (local-env->storage (env->local env)))
+             ((ev &) (init-backtrace (check_non_overlapping_slices desc.slices)
+                                     storage pos))
+             ((ev updated) (init-backtrace (write_to_bitvector desc.slices v base)
+                                           storage pos)))
+          (assign-prepared-lexpr env desc.base updated))
+        :prle_setarray
+        (b* (((ev base) (read-prepared-lexpr env desc.base))
+             ((unless (val-case base :v_array))
+              (ev_error "le_setarray non array base" base (list pos)))
+             ((ev index) (v_to_int desc.index))
+             (elts (v_array->arr base))
+             ((unless (and (<= 0 index) (< index (len elts))))
+              (ev_error "DE_BI: le_setarray index out of bounds" index (list pos))))
+          (assign-prepared-lexpr env desc.base
+                                 (v_array (update-nth index (val-fix v) elts))))
+        :prle_setfield
+        (b* (((ev base) (read-prepared-lexpr env desc.base))
+             ((unless (and (val-case base :v_record)
+                           (omap::assoc desc.field (v_record->rec base))))
+              (ev_error "Invalid field assignment" desc.field (list pos))))
+          (assign-prepared-lexpr env desc.base
+                                 (v_record (omap::update desc.field (val-fix v)
+                                                         (v_record->rec base)))))
+        :prle_setfields
+        (b* (((unless (eql (len desc.fields) (len desc.pairs)))
+              (ev_error "le_setfields length mismatch" desc.fields (list pos)))
+             ((ev base) (read-prepared-lexpr env desc.base))
+             ((ev updated) (bitvec_fields_to_record desc.fields desc.pairs base v)))
+          (assign-prepared-lexpr env desc.base updated))
+        :prle_setcollectionfields
+        (b* (((unless (eql (len desc.fields) (len desc.pairs)))
+              (ev_error "le_setfields length mismatch" desc.fields (list pos)))
+             ((ev base) (env-find-global desc.base env))
+             ((ev updated) (bitvec_fields_to_record desc.fields desc.pairs base v)))
+          (ev_normal (env-assign-global desc.base updated env)))
+        :prle_destructuring
+        (val-case v
+          :v_array (if (eql (len v.arr) (len desc.elts))
+                       (assign-prepared-lexpr-list env desc.elts v.arr)
+                     (ev_error "le_destructuring length mismatch" desc.elts (list pos)))
+          :otherwise (ev_error "le_destructuring type mismatch" (val-fix v)
+                               (list pos))))))
+
+  (define assign-prepared-lexpr-list ((env env-p) (lx prepared-lexpr-list-p)
+                                      (vals vallist-p))
+    :guard (eql (len lx) (len vals))
+    :returns (res env_eval_result-p)
+    :measure (prepared-lexpr-list-count lx)
+    (b* (((when (atom lx)) (ev_normal (env-fix env)))
+         ((ev next-env) (assign-prepared-lexpr env (car lx) (car vals))))
+      (assign-prepared-lexpr-list next-env (cdr lx) (cdr vals))))
+  :verify-guards nil
+  ///
+  (verify-guards assign-prepared-lexpr)
+  (fty::deffixequiv-mutual assign-prepared-lexpr)
+  (std::defret-mutual <fn>-does-not-throw
+    (defret assign-prepared-lexpr-does-not-throw
+      (not (equal (eval_result-kind res) :ev_throwing))
+      :fn assign-prepared-lexpr)
+    (defret assign-prepared-lexpr-list-does-not-throw
+      (not (equal (eval_result-kind res) :ev_throwing))
+      :fn assign-prepared-lexpr-list)
+    :hints (("Goal" :in-theory (enable env-find-global write_to_bitvector vbv-to-int
+                                      v_to_int bitvec_fields_to_record))))))
 
 (defxdoc asl-interpreter-syntactic-requirements-for-programmatic-derivation
   :parents (asl-interpreter-mutual-recursion)
@@ -2021,6 +2210,45 @@ see the local environment in any returned object.</p>
                            (evo_normal (func_result primres (env->global env)))))))
 
 
+     (define prepare_lexpr ((env env-p) (lx lexpr-p)
+                            &key ((clk natp) 'clk) (orac 'orac))
+       :short "Evaluate the operands of an assignment target before any writes."
+       :returns (mv (res prepared-lexpr-result-p) new-orac)
+       :measure (nats-measure clk 0 (lexpr-count* lx) 0)
+       (b* ((pos (lexpr->pos_start lx))
+            (lx (lexpr->desc lx)))
+         (lexpr_desc-case lx
+           :le_discard (evo_normal (prepared-lexpr (prle_discard) pos))
+           :le_var (evo_normal (prepared-lexpr (prle_var lx.name) pos))
+           :le_slice
+           (b* (((evoo base) (prepare_lexpr env lx.base))
+                ((evoo (intpairlist/env ranges)) (eval_slice_list env lx.slices)))
+             (evo_normal (prepared-lexpr (prle_slice base ranges.pairlist) pos)))
+           :le_setarray
+           (b* (((evoo base) (prepare_lexpr env lx.base))
+                ((evoo (expr_result index)) (eval_expr env lx.index)))
+             (evo_normal (prepared-lexpr (prle_setarray base index.val) pos)))
+           :le_setfield
+           (b* (((evoo base) (prepare_lexpr env lx.base)))
+             (evo_normal (prepared-lexpr (prle_setfield base lx.field) pos)))
+           :le_setfields
+           (b* (((evoo base) (prepare_lexpr env lx.base)))
+             (evo_normal (prepared-lexpr (prle_setfields base lx.fields lx.pairs) pos)))
+           :le_setcollectionfields
+           (evo_normal (prepared-lexpr (prle_setcollectionfields lx.base lx.fields lx.pairs) pos))
+           :le_destructuring
+           (b* (((evoo elts) (prepare_lexpr_list env lx.elts)))
+             (evo_normal (prepared-lexpr (prle_destructuring elts) pos))))))
+
+     (define prepare_lexpr_list ((env env-p) (lx lexprlist-p)
+                                 &key ((clk natp) 'clk) (orac 'orac))
+       :returns (mv (res prepared-lexpr-list-result-p) new-orac)
+       :measure (nats-measure clk 0 (lexprlist-count* lx) 0)
+       (b* (((when (atom lx)) (evo_normal nil))
+            ((evoo first) (prepare_lexpr env (car lx)))
+            ((evoo rest) (prepare_lexpr_list env (cdr lx))))
+         (evo_normal (cons first rest))))
+
      (define eval_lexpr ((env env-p)
                          (lx lexpr-p)
                          (v val-p)
@@ -2158,9 +2386,15 @@ global) environment."
                                        (evo_error "tuple length mismatch" s (list pos)))
                             :otherwise (evo_error "local declaration type mismatch" s (list pos)))))
            :s_assign
-           (b* (((evoo (expr_result v)) (eval_expr env s.expr))
-                ((evoo new-env) (eval_lexpr v.env s.lexpr v.val)))
-             (evo_normal (continuing new-env)))
+           (b* ((olderp (version-eac2-or-before
+                          (global-env->static (env->global env))))
+                ((evoo (expr_result v)) (eval_expr env s.expr)))
+             (if olderp
+                 (b* (((evoo new-env) (eval_lexpr v.env s.lexpr v.val)))
+                   (evo_normal (continuing new-env)))
+               (b* (((evoo target) (prepare_lexpr v.env s.lexpr))
+                    ((evo new-env) (assign-prepared-lexpr v.env target v.val)))
+                 (evo_normal (continuing new-env)))))
            :s_call (b* (((call c) s.call)
                         ((evoo (exprlist_result cres)) (eval_call c.name env c.params c.args pos)))
                      (evo_normal (continuing cres.env)))

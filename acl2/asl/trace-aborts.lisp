@@ -152,3 +152,28 @@
               "Trace abort"))
   :hints(("Goal" :in-theory (enable concat_bitvectors))))
 
+(defthm not-trace-abort-of-read-array-element
+  (not (equal (ev_error->desc (read-array-element array index pos))
+              "Trace abort"))
+  :hints (("Goal" :in-theory (enable read-array-element))))
+
+(defthm not-trace-abort-of-read-prepared-slices
+  (not (equal (ev_error->desc (read-prepared-slices ranges src pos))
+              "Trace abort"))
+  :hints (("Goal" :in-theory (enable read-prepared-slices))))
+
+(defthm not-trace-abort-of-read-prepared-lexpr
+  (not (equal (ev_error->desc (read-prepared-lexpr env lx))
+              "Trace abort"))
+  :hints (("Goal" :induct (read-prepared-lexpr env lx)
+           :in-theory (enable read-prepared-lexpr))))
+
+(std::defret-mutual <fn>-not-trace-abort
+  (defret assign-prepared-lexpr-not-trace-abort
+    (not (equal (ev_error->desc res) "Trace abort"))
+    :fn assign-prepared-lexpr)
+  (defret assign-prepared-lexpr-list-not-trace-abort
+    (not (equal (ev_error->desc res) "Trace abort"))
+    :fn assign-prepared-lexpr-list)
+  :hints (("Goal" :in-theory (enable assign-prepared-lexpr assign-prepared-lexpr-list)))
+  :mutual-recursion assign-prepared-lexpr)

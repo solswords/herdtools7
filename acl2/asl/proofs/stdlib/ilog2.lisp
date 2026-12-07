@@ -33,7 +33,7 @@
 
 
 
-(defloop ilog2-loop-1
+(defloop-stdlib ilog2-loop-1
   :function "ILog2"
   :looptype :s_while
   :nth 0
@@ -59,7 +59,7 @@
 
 
 
-(defloop ilog2-loop-2
+(defloop-stdlib ilog2-loop-2
   :function "ILog2"
   :looptype :s_while
   :nth 1
@@ -85,7 +85,7 @@
                                                      (LOCAL-ENV->STORAGE (ENV->LOCAL ENV)))))))))))
 
 
-(defloop ilog2-loop-3
+(defloop-stdlib ilog2-loop-3
   :function "ILog2"
   :looptype :s_while
   :nth 2

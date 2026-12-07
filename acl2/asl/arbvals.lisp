@@ -608,6 +608,8 @@
                                      (exprlist-arbaddr-offset 2)
                                      (exprlist-arbaddr-offset 3))
     (eval_subprogram-*a              )
+    (prepare_lexpr-*a                 (lexpr-arbaddr-offset 1))
+    (prepare_lexpr_list-*a            (lexprlist-arbaddr-offset 1))
     (eval_lexpr-*a                   (lexpr-arbaddr-offset 1))
     (eval_lexpr_list-*a              (lexprlist-arbaddr-offset 1))
     (eval_limit-*a                   (maybe-expr-arbaddr-offset 1))

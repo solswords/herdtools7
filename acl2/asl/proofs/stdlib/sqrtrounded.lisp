@@ -36,7 +36,7 @@
 
 
 
-(defloop sqrtrounded-loop
+(defloop-stdlib sqrtrounded-loop
   :function "SqrtRounded"
   :looptype :s_for
   :local-vars (((v_real mant) "__stdlib_local_mant")

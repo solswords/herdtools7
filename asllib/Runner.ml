@@ -189,7 +189,9 @@ let run (args : args) : int =
         end in
         let module Lisp = ToLisp.Make (LispConf) in
         let lisp_ast = Lisp.of_ast typed_ast in
-        let lisp_static_env = Lisp.of_static_env_global static_env in
+        let lisp_static_env =
+          Lisp.of_static_env_global ~asl1_revision:args.asl1_revision static_env
+        in
         let module LispPP = Lispobj.MakePrinter (LispConf) in
         LispPP.pp Format.std_formatter
           (Lispobj.Cons (lisp_static_env, lisp_ast))

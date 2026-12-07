@@ -73,7 +73,7 @@
                   :in-theory (disable v_int-of-fields
                                       equal-of-v_int)))))
 
-(defloop replicate-1-loop
+(defloop-stdlib replicate-1-loop
   :function "Replicate-1"
   :looptype :s_for
   :index-var i
@@ -274,7 +274,7 @@
                   (equal (loghead 1 x) x))
          :hints(("Goal" :in-theory (enable bitops::loghead**)))))
 
-(defloop BitCount-loop
+(defloop-stdlib BitCount-loop
   :function "BitCount"
   :looptype :s_for
   :index-var i
@@ -325,7 +325,7 @@
 
 
 
-(defloop LowestSetBit-loop
+(defloop-stdlib LowestSetBit-loop
   :function "LowestSetBit"
   :looptype :s_for
   :index-var i
@@ -405,7 +405,7 @@
 
 
 
-(defloop HighestSetBit-loop
+(defloop-stdlib HighestSetBit-loop
   :function "HighestSetBit"
   :looptype :s_for
   :index-var i
