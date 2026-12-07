@@ -44,13 +44,16 @@ module type S = sig
   val po : relax list
 
   (* Parse the `input` to `Ast.t` using the input grammar *)
-  val parse_ast : ((Lexing.lexbuf -> Parser.token) -> Lexing.lexbuf -> string Ast.t) -> string -> string Ast.t
+  val parse_ast : ((Lexing.lexbuf -> Parser.token) -> Lexing.lexbuf -> (string,string) Ast.t) -> string -> (string,string) Ast.t
+  val parse_sequence_ast : ((Lexing.lexbuf -> Parser.token) -> Lexing.lexbuf -> (string,string) Ast.t) -> string list -> (string,string) Ast.t
   (* Parse the input relaxation (or relaxations sequences), and expand the wildcard
      syntax into primitive edges and annotations *)
-  val parse_sequence_ast : ((Lexing.lexbuf -> Parser.token) -> Lexing.lexbuf -> string Ast.t) -> string list -> string Ast.t
+  val parse_expand_relaxs_ast :
+    ?ppo:((relax -> relax list -> relax list) -> relax list -> relax list)
+        -> (string,string) Ast.t -> (string,edge) Ast.t
   val parse_expand_relaxs :
     ?ppo:((relax -> relax list -> relax list) -> relax list -> relax list)
-        -> string Ast.t -> relax list
+        -> (string,string) Ast.t -> relax list
 
   (* Remove invalid relax from the list *)
   val remove_invalid_relaxes : relax list -> relax list
@@ -170,7 +173,7 @@ and type edge = E.edge
                   k) k in
           k
 
-        let iter_relax wildcard = Misc.fold_to_iter (fold_relax wildcard)
+        let iter_relax wildcard = Base.Misc.fold_to_iter (fold_relax wildcard)
 
 
 (***********)
@@ -300,7 +303,7 @@ and type edge = E.edge
             ]
 
         let expand_relaxs rs =
-          let expand_relax r = E.expand_edges r Misc.cons in
+          let expand_relax r = E.expand_edges r Base.Misc.cons in
           List.fold_right expand_relax rs []
 
         let relax_to_sequence relax = match relax with
@@ -345,7 +348,7 @@ and type edge = E.edge
 
         let parse_expand_relax ?(ppo=(fun _ k -> k)) str =
           let unfold_ppo () =
-            let relaxs = ppo Misc.cons [] in
+            let relaxs = ppo Base.Misc.cons [] in
             match relaxs with
             | [] -> Warn.fatal "Bad relax: PPO"
             | r -> r in
@@ -359,16 +362,22 @@ and type edge = E.edge
               | None ->
                   (* Parse primitive edge *)
                   try [[E.parse_edge str]]
-                  with Misc.UserError _ as err -> raise err
+                  with Base.Misc.UserError _ as err -> raise err
                      | _ -> Warn.fatal "Bad relax: %s" str
               end in
           (* expand the wildcard edges and annotations *)
           expand_relaxs parsed_edges
           |> relax_list_to_choice
 
-          let parse_expand_relaxs ?(ppo=(fun _ k -> k)) ast =
+          let parse_expand_relaxs_ast ?(ppo=(fun _ k -> k)) ast =
             Ast.bind ast (parse_expand_relax ~ppo)
+
+          let parse_expand_relaxs ?(ppo=(fun _ k -> k)) ast =
+            parse_expand_relaxs_ast ~ppo ast
               |> Ast.expand
+                   (fun pred _ ->
+                     Warn.user_error
+                       "predicate %s is only supported by diy7 search." pred)
 
         (* After wildcard and macro expansion, remove invalid relaxations
            whose adjacent concrete edges cannot appear consecutively.
@@ -563,7 +572,7 @@ and type edge = E.edge
 
 
         let compact_sequence es1 es2 =
-          let e1 = Misc.last es1 and e2 = List.hd es2 in
+          let e1 = Base.Misc.last es1 and e2 = List.hd es2 in
           begin match E.get_ie e1, E.get_ie e2 with
           | Int,Int when E.can_precede e1 e2 ->
               E.compact_sequence es1 es2 e1 e2

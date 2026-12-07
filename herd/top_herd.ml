@@ -62,8 +62,10 @@ module TestResult = struct
     | None -> false
     | Some f -> Flag.Map.mem (Flag.Flag f) c.flagged)
 
-  type ('conc, 'sets, 'rels) execution =
+  type ('conc, 'state, 'sets, 'rels, 'event) execution =
     { concrete : 'conc;
+      final_state : 'state;
+      check_result : 'event CheckResult.t;
       passes_check : bool;
       flags : Flag.Set.t;
       sets : 'sets Lazy.t;
@@ -71,6 +73,8 @@ module TestResult = struct
     }
 
   let concrete x = x.concrete
+  let final_state x = x.final_state
+  let check_result x = x.check_result
   let passes_check x = x.passes_check
   let flags x = x.flags
   let sets x = Lazy.force x.sets
@@ -85,7 +89,7 @@ module TestResult = struct
     module T = Test_herd.Make (S.A)
 
     type nonrec stats = S.A.StateSet.t stats
-    type nonrec execution = (S.concrete, S.set_pp, S.rel_pp) execution
+    type nonrec execution = (S.concrete, S.A.final_state, S.set_pp, S.rel_pp, S.event) execution
     type nonrec t = (S.event_structure, execution, stats) t
 
     let count_prop ~byte test c =
@@ -103,6 +107,7 @@ end
 
 module type PrinterConfig = sig
   module PC : PrettyConf.S
+  module Timer : Timer.S
   val candidates : bool
   val verbose : int
   val show : PrettyConf.show
@@ -118,6 +123,10 @@ module Printer (O : PrinterConfig) (S : SemExtra.S) = struct
 (* Location out printing *)
   let tr_out test = OutMapping.info_to_tr  test.Test_herd.info
 
+  let dump_final_state test =
+    A.do_dump_final_state
+      test.Test_herd.type_env test.Test_herd.ffaults (tr_out test)
+
 (* Check condition *)
 
   let check_cond cstr c =
@@ -126,6 +135,13 @@ module Printer (O : PrinterConfig) (S : SemExtra.S) = struct
     | ExistsState _ -> c.TestResult.pos > 0
     | NotExistsState _-> c.TestResult.pos = 0
     | ForallStates _  -> c.TestResult.neg = 0
+
+  let verdict cstr c =
+    let verdict =
+      let has_bad_execs = TestResult.has_bad_execs ~badflag:O.badflag in
+      let ok = check_cond cstr c in
+      if has_bad_execs c then "Undef" else if ok then "Ok" else "No" in
+    (if Base.Misc.is_some c.TestResult.cutoff then "Loop " else "") ^ verdict
 
   let check_wit cstr c =
     let open ConstrGen in
@@ -178,19 +194,12 @@ module Printer (O : PrinterConfig) (S : SemExtra.S) = struct
     let tr_out = tr_out test in
     fprintf fmt "States %i\n" nfinals ;
     let state_set_str =
-      A.StateSet.pp_str "\n" (fun st ->
-        A.do_dump_final_state
-          test.Test_herd.type_env test.Test_herd.ffaults
-          tr_out st) finals
+      A.StateSet.pp_str "\n" (dump_final_state test) finals
     in
     if nfinals > 0 then
       fprintf fmt "%s\n" state_set_str;
 (* Condition result *)
-    let has_bad_execs = TestResult.has_bad_execs ~badflag:O.badflag in
-    let ok = check_cond cstr c in
-    fprintf fmt "%s%s\n"
-      (if Misc.is_some c.cutoff then "Loop " else "")
-      (if has_bad_execs c then "Undef" else if ok then "Ok" else "No") ;
+    fprintf fmt "%s\n" (verdict cstr c) ;
     fprintf fmt "Witnesses\n" ;
     let pos,neg = check_wit cstr c in
     fprintf fmt "Positive: %i Negative: %i\n" pos neg ;
@@ -219,16 +228,72 @@ module Printer (O : PrinterConfig) (S : SemExtra.S) = struct
 (* Auto info or Hash only*)
     List.iter
       (fun (k,v) ->
-        if Misc.string_eq k "Hash" then
+        if Base.Misc.string_eq k "Hash" then
           fprintf fmt "%s=%s\n" k v)
       test.Test_herd.info
 
   module PP = Pretty.Make (S)
 
   let dump_exec_graph model test exec chan =
+    let state_caption =
+      if O.PC.showfinalstate then
+        Some (dump_final_state test (TestResult.final_state exec))
+      else None in
     TestResult.(
       PP.dump_legend chan model test O.show (concrete exec)
-        ~sets:(sets exec) (relations exec))
+        ?final_state:state_caption ~sets:(sets exec) (relations exec))
+
+  type graph = {
+    structure : S.event_structure;
+    rfmap : S.rfmap;
+    state : A.final_state;
+    sets : S.set_pp;
+    relations : S.rel_pp;
+  }
+
+  let dump_exec_graphs model test result chan =
+    (* The nested iterator scope counts once; keep timing projection and
+       rendering after exploration has finished. *)
+    O.Timer.with_timer O.Timer.run @@ fun () ->
+    let pending = ref [] in
+    let stats = result.TestResult.exec_iter
+        (fun exec ->
+          (* Evaluate the graph data now so buffering it is not kept in memory
+             for long. *)
+          let sets = TestResult.sets exec in
+          let relations = TestResult.relations exec in
+          let concrete = TestResult.concrete exec in
+          let graph = {
+            structure = concrete.S.str;
+            rfmap = concrete.S.rfmap;
+            state = TestResult.final_state exec;
+            sets;
+            relations;
+          } in
+          pending := graph :: !pending) in
+    let graphs = List.rev !pending in
+    pending := [];
+    (* Outcomes include registers read on other execution paths. *)
+    let locations = A.StateSet.fold
+        (fun (state,_,_) locations ->
+          List.fold_left
+            (fun locations (loc,_) -> A.RLocSet.add loc locations)
+            locations (A.rstate_to_list state))
+        stats.TestResult.states A.RLocSet.empty in
+    let count = List.length graphs in
+    List.iter
+      (fun graph ->
+        let state,faults,solver = graph.state in
+        let state = A.rstate_filter
+            (fun loc -> match ConstrGen.loc_of_rloc loc with
+              | A.Location_global _ -> true
+              | A.Location_reg _ -> A.RLocSet.mem loc locations)
+            state in
+        let final_state = dump_final_state test (state,faults,solver) in
+        PP.dump_legend_es chan model test O.show graph.structure graph.rfmap
+          ~final_state ~sets:graph.sets graph.relations)
+      graphs;
+    count,stats
 end
 
 module Make(O:Config)(M:XXXMem.S) =
@@ -340,7 +405,7 @@ module Make(O:Config)(M:XXXMem.S) =
       let cstr = T.find_our_constraint test in
       let check = check_prop solver test in
 
-      fun conc (st,flts) (set_pp,vbpp) flags c ->
+      fun conc (st,flts) (set_pp,vbpp) flags check_result c ->
         if do_observed && not (all_observed test conc) then c
         else if
           match O.throughflag with
@@ -381,10 +446,13 @@ module Make(O:Config)(M:XXXMem.S) =
               | ShowAll -> true
               | ShowNone -> false
               | ShowFlag f -> Flag.Set.mem (Flag.Flag f) flags in
+            let fsc = do_restrict test (st,flts,solver) in
             begin if show_exec then
               let exec =
                 {
                   TestResult.concrete = conc;
+                  final_state = fsc;
+                  check_result;
                   passes_check = ok;
                   flags;
                   sets = set_pp;
@@ -393,7 +461,6 @@ module Make(O:Config)(M:XXXMem.S) =
               in
               emit_exec exec
             end;
-            let fsc = do_restrict test (st,flts,solver) in
             let r =
               Count.{
                 cands = c.cands+1;
@@ -435,7 +502,7 @@ module Make(O:Config)(M:XXXMem.S) =
     let check_failed_model_kont
           cutoff cs solver
           emit_exec test do_restrict
-          conc (st,flts) (set_pp,vbpp) flags c  =
+          conc (st,flts) (set_pp,vbpp) flags ~check_result c  =
 
       let open S.M.VC in
       match cs with
@@ -444,28 +511,27 @@ module Make(O:Config)(M:XXXMem.S) =
           if O.debug.Debug_herd.top then
             model_kont solver
               emit_exec test do_restrict
-              conc (st,flts) (set_pp,vbpp) flags c
+              conc (st,flts) (set_pp,vbpp) flags check_result c
           else raise e
       | Some (Warn msg) ->
          (* Warn and ignore *)
          Warn.warn_always "%s, legal outcomes may be missing" msg ;
          c
       | Some (Assign _)|Some (Predicate _)| None ->
-          if not showcutoff && Misc.is_some cutoff then c
+          if not showcutoff && Base.Misc.is_some cutoff then c
           else
             model_kont solver
               emit_exec test do_restrict
-              conc (st,flts) (set_pp,vbpp) flags c
+              conc (st,flts) (set_pp,vbpp) flags check_result c
 
     type test_results = TestResult.Make(M.S).t
 
     (* Driver *)
     let run test =
-      O.Timer.start O.Timer.run;
-      O.Timer.start O.Timer.semantics;
+      O.Timer.with_timer O.Timer.run @@ fun () ->
       let { MC.event_structures=rfms; MC.overwritable_labels=owls; },test =
-        MC.glommed_event_structures ~is_pgm:true test in
-      O.Timer.stop O.Timer.semantics;
+        O.Timer.with_timer O.Timer.semantics (fun () ->
+          MC.glommed_event_structures ~is_pgm:true test) in
 
       let restrict_faults =
         if !Opts.dumpallfaults then
@@ -490,50 +556,63 @@ module Make(O:Config)(M:XXXMem.S) =
 
       let event_structures = List.map (fun (_, _, es) -> es) rfms in
 
-      let exec_iter = fun emit_exec ->
+      let exec_iter emit_exec =
+        O.Timer.with_timer O.Timer.run @@ fun () ->
+        (* Both checkers invoke this callback with the model timer running.
+           Graph preparation and execution consumers belong to run timing. *)
+        let emit_without_model_timing exec =
+          O.Timer.stop O.Timer.model;
+          Fun.protect
+            ~finally:(fun () -> O.Timer.start O.Timer.model)
+            (fun () -> emit_exec exec) in
         (* Thanks to the existence of check_test, XXMem modules
            apply their internal functors once *)
         let call_model conc ofail solver c =
-          O.Timer.start O.Timer.model ;
+          O.Timer.with_timer O.Timer.model @@ fun () ->
           let check_test = M.check_event_structure test in
           (* Checked pruned executions before even calling model *)
-          let cutoff =  S.find_cutoff conc.S.str.S.E.events in
+          let cutoff = S.find_cutoff conc.S.str.S.E.events in
           let c =
-            if Misc.is_some cutoff then Count.{ c with cutoff = cutoff }
+            if Base.Misc.is_some cutoff then Count.{ c with cutoff = cutoff }
             else c in
           (* Discard pruned executions if not explicitely required *)
-          let c = check_test
-              conc kfail
-              (check_failed_model_kont cutoff
-                 ofail solver emit_exec test final_state_restrict_locs) c in
-          O.Timer.stop O.Timer.model; c in
+          check_test
+            conc kfail
+            (check_failed_model_kont cutoff
+               ofail solver emit_without_model_timing
+               test final_state_restrict_locs) c in
         let c =
-        if O.statelessrc11
-        then let module SL = Slrc11.Make(struct include MC let skipchecks = O.skipchecks end) in
-             SL.check_event_structure test rfms kfail (fun _ c -> c)
-          (model_kont A.CS.empty_solver emit_exec test final_state_restrict_locs) start
-        else
-        try iter_rfms test rfms owls call_model start
-        with
-        | Over c -> c
+          try
+            if O.statelessrc11 then
+              let module SL = Slrc11.Make(struct
+                include MC
+                let skipchecks = O.skipchecks
+              end) in
+              (* This checker combines exploration and model checking. *)
+              O.Timer.with_timer O.Timer.model (fun () ->
+                SL.check_event_structure test rfms kfail (fun _ c -> c)
+                  (model_kont A.CS.empty_solver emit_without_model_timing
+                     test final_state_restrict_locs) start)
+            else
+              iter_rfms test rfms owls call_model start
+          with
+          | Over c -> c
         in
-(* Reduce final states, so as to show relevant locations only *)
-      let finals =
-        let open Count in
-        if O.outcomereads then
-          let do_restrict (st,flts,solver) =
-            let st =
-              A.rstate_filter
-                (fun rloc ->
-                  let loc = ConstrGen.loc_of_rloc rloc in
-                  match loc with
-                  | A.Location_global _ -> true
-                  | A.Location_reg _ -> A.LocSet.mem loc c.reads)
-                st in
-                st,flts,solver in
-          A.StateSet.map do_restrict c.states
-        else c.states in
-        O.Timer.stop O.Timer.run;
+        (* Reduce aggregate outcomes to the displayed registers. *)
+        let project_final_state (st,flts,solver) =
+          let st =
+            A.rstate_filter
+              (fun rloc ->
+                let loc = ConstrGen.loc_of_rloc rloc in
+                match loc with
+                | A.Location_global _ -> true
+                | A.Location_reg _ -> A.LocSet.mem loc c.Count.reads)
+              st in
+          st,flts,solver in
+        let finals =
+          if O.outcomereads then
+            A.StateSet.map project_final_state c.Count.states
+          else c.Count.states in
         {
           states = finals;
           TestResult.cfail = c.Count.cfail;

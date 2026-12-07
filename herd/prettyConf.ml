@@ -43,7 +43,7 @@ let pp_show = function
   | ShowWit -> "wit"
   | ShowFlag f -> Printf.sprintf "flag<%s>" f
 
-let parse_show tag = match Misc.lowercase tag with
+let parse_show tag = match Base.Misc.lowercase tag with
 | "prop" -> Some ShowProp
 | "cond" -> Some ShowCond
 | "none" -> Some ShowNone
@@ -144,6 +144,7 @@ module type S = sig
   val labelbox : bool
   val showthread : bool
   val showlegend : bool
+  val showfinalstate : bool
   val showfinalrf : bool
   val showinitrf : bool
   val finaldotpos : float * float

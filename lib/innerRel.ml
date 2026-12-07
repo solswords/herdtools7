@@ -13,6 +13,8 @@
 (* license as circulated by CEA, CNRS and INRIA at the following URL        *)
 (* "http://www.cecill.info". We also give a copy in LICENSE.txt.            *)
 (****************************************************************************)
+module Misc = Base.Misc
+
 
 module type S =  sig
 
@@ -64,6 +66,7 @@ module type S =  sig
   val restrict_domain_transitive_closure : Elts.t -> t -> t
 
 (* Direct cycles *)
+  val get_reflexive : t -> elt0 option
   val is_reflexive : t -> bool
   val is_irreflexive : t -> bool
 
@@ -109,6 +112,9 @@ module type S =  sig
 
 (* Strongly connected compoments, processed in inverse dependency order. *)
   val scc_kont : (elt0 list -> 'a -> 'a) -> 'a -> elt0 list -> t -> 'a
+  val scc_kont_succs :
+    (elt0 list -> 'a -> 'a) -> 'a -> elt0 list ->
+    (elt0 -> Elts.t) -> 'a
 
 
 (* Is the parent relation of a hierarchy *)
@@ -204,7 +210,7 @@ module Make(O:MySet.OrderedType) : S
             let ms,ns = pop_until n ns in
             m::ms,ns
 
-    let dfs kont kont_scc m =
+    let dfs kont kont_scc successors =
       let rec dfs n ((res,s) as r) =
         try M.find n s.visit,r
         with
@@ -220,7 +226,7 @@ module Make(O:MySet.OrderedType) : S
                 (fun v (m0,r) ->
                    let m1,(res,s) = dfs v r in
                    Misc.min_int m0 m1,(kont n v res,s))
-                (succs m n)
+                (successors n)
                 (id0,(res,s)) in
             if not (Misc.int_eq min id0) then
               r (* n is part of previously returned scc *)
@@ -236,7 +242,7 @@ module Make(O:MySet.OrderedType) : S
 
     (* Nodes are implicit keys of map *)
     let scan_map kont kont_scc res m =
-      let dfs = dfs kont kont_scc m in
+      let dfs = dfs kont kont_scc (succs m) in
       let (res,_) =
         M.fold
           (fun n _ r -> let _,r = dfs n r in r)
@@ -245,14 +251,15 @@ module Make(O:MySet.OrderedType) : S
       res
 
 (*
- * Graph is given as a set of nodes [nodes] and a relation [m].
- * Notice that for a node [n] in [nodes] but not in [m],
+ * Graph is given as a set of nodes [nodes] and a set of
+ * events [successors] from an evaluated relation.
+ * Notice that for a node [n] in [nodes] but not in [successors],
  * [dfs ....] is called on [n] and this is important,
  * for instance for the equation solving as performed
  * by [scc_kont ...] below.
  *)
-    let scan_nodes_rel kont kont_scc res nodes m =
-      let dfs = dfs kont kont_scc m in
+    let scan_nodes_succs kont kont_scc res nodes successors =
+      let dfs = dfs kont kont_scc successors in
       let (res,_) =
         List.fold_left
           (fun r n -> let _,r = dfs n r in r)
@@ -260,6 +267,10 @@ module Make(O:MySet.OrderedType) : S
           nodes
       in
       res
+
+(* Equivalent to scan_nodes_succs but accepting an relation [m] *)
+    let scan_nodes_rel kont kont_scc res nodes m =
+      scan_nodes_succs kont kont_scc res nodes (succs m)
 
 (*
  * Scan the graph [m] in topological order,
@@ -269,7 +280,7 @@ module Make(O:MySet.OrderedType) : S
  * [dfs] will *not* be called on [n].
  *)
     let scan_restrict_domain_rel kont kont_scc res nodes m =
-      let dfs = dfs kont kont_scc m in
+      let dfs = dfs kont kont_scc (succs m) in
       let (res,_) =
         M.fold
           (fun n _ r ->
@@ -416,7 +427,17 @@ module Make(O:MySet.OrderedType) : S
 
   (* Reflexivity check *)
 
-  let is_reflexive m = M.exists Elts.mem m
+  let get_reflexive m =
+    let exception Found of elt0 in
+    try
+      M.iter (fun x ys -> if Elts.mem x ys then raise (Found x)) m ;
+      None
+    with Found x -> Some x
+
+  let is_reflexive m =
+    match get_reflexive m with
+    | None -> false
+    | Some _ -> true
 
   let is_irreflexive r = not (is_reflexive r)
 
@@ -616,6 +637,11 @@ module Make(O:MySet.OrderedType) : S
       let kont _ _ r = r
       and kont_scc _ ns r = kont ns r in
       FullSCC.scan_nodes_rel kont kont_scc res nodes edges
+
+    let scc_kont_succs kont res nodes successors =
+      let kont _ _ r = r
+      and kont_scc _ ns r = kont ns r in
+      FullSCC.scan_nodes_succs kont kont_scc res nodes successors
 
     (* Check hierarchy *)
 

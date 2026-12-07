@@ -17,6 +17,8 @@
 (* Hadrien Renaud, University College London, UK.                           *)
 (****************************************************************************)
 
+module Misc = Base.Misc
+
 let aarch64_iico_ctrl = "aarch64_iico_ctrl"
 let aarch64_iico_data = "aarch64_iico_data"
 let aarch64_iico_order = "aarch64_iico_order"
@@ -1684,14 +1686,15 @@ module Make (TopConf : AArch64Sig.Config) (V : Value.AArch64ASL) :
       | Some _ when AArch64.is_mixed -> check_strict test_aarch64 ii
       | Some (fname, args) -> (
           profile "build AArch64 semantics from ASL" @@ fun () ->
-          Timer.start Timer.semantics;
-          let test_asl, eqs_test = fake_test ii fname args in
-          let model = build_model_from_file "asl.cat" in
-          let { MC.event_structures = rfms; _ }, test_asl =
-            profile "run ASL Semantics" @@ fun () ->
-            MC.glommed_event_structures ~is_pgm:false test_asl
+          let test_asl, eqs_test, model, rfms =
+            Timer.with_timer Timer.semantics (fun () ->
+              let test_asl, eqs_test = fake_test ii fname args in
+              let model = build_model_from_file "asl.cat" in
+              let { MC.event_structures = rfms; _ }, test_asl =
+                profile "run ASL Semantics" @@ fun () ->
+                MC.glommed_event_structures ~is_pgm:false test_asl in
+              test_asl, eqs_test, model, rfms)
           in
-          Timer.stop Timer.semantics;
           let () =
             if _dbg then
               Printf.eprintf "Got rfms back: %d of them.\n%!" (List.length rfms)
@@ -1712,16 +1715,15 @@ module Make (TopConf : AArch64Sig.Config) (V : Value.AArch64ASL) :
               let () = if _dbg then prerr_endline "ASL cat, failure" in
               acc
             in
-            let ksuccess conc _fs (out_sets, out_show) _flags acc =
+            let ksuccess conc _fs (out_sets, out_show) _flags
+                  ~check_result:_check_result acc =
               let () = if _dbg then prerr_endline "ASL cat, success" in
               let c = (conc, cs, Lazy.force out_sets, Lazy.force out_show) in
               let () = end_profile t0 "ASL cat, success" in
               Translator.tr_execution ii eqs_test c :: acc
             in
-            Timer.start Timer.model;
-            let c = check_event_structure model test_asl conc kfail ksuccess acc in
-            Timer.stop Timer.model;
-            c
+            Timer.with_timer Timer.model (fun () ->
+              check_event_structure model test_asl conc kfail ksuccess acc)
           in
           let check_and_translate acc c =
             profile "check and translate" @@ fun () ->

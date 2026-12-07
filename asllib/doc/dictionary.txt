@@ -416,6 +416,7 @@ compiler
 compilers
 complement
 complete
+completed
 completes
 complex
 complexity
@@ -750,6 +751,7 @@ encounters
 end
 endian
 ending
+endings
 ends
 enforce
 enforced
@@ -1280,6 +1282,7 @@ lexicographic
 liable
 library
 like
+likewise
 limit
 limitation
 limited
@@ -1581,6 +1584,7 @@ parsing
 part
 partial
 particular
+particularly
 partitions
 partnership
 party
@@ -1656,6 +1660,8 @@ prefixed
 premature
 premise
 premises
+prepared
+preparing
 prepending
 preprocessing
 presence
@@ -1890,6 +1896,7 @@ result
 resulting
 results
 retain
+retained
 retaining
 retains
 retrieves
@@ -2289,6 +2296,7 @@ traversing
 treat
 treated
 treating
+treatment
 tree
 trees
 trial

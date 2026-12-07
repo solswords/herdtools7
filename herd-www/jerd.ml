@@ -16,6 +16,7 @@
 
 (** Entry point to Herd  *)
 open Js_of_ocaml
+module Misc = Base.Misc
 open Printf
 open Herd_core
 open Opts
@@ -276,6 +277,7 @@ let run_herd bell cat litmus cfg cat_label =
       let labelbox = !PP.labelbox
       let showthread = !PP.showthread
       let showlegend = !PP.showlegend
+      let showfinalstate = !PP.showfinalstate
       let showfinalrf = !PP.showfinalrf
       let showinitrf = !PP.showinitrf
       let finaldotpos = !PP.finaldotpos

@@ -65,6 +65,8 @@ module type S =  sig
   val restrict_domain_transitive_closure : Elts.t -> t -> t
 
 (* Direct cycles *)
+  (* One node with a self-edge, or None if the relation is irreflexive. *)
+  val get_reflexive : t -> elt0 option
   val is_reflexive : t -> bool
   val is_irreflexive : t -> bool
 
@@ -118,6 +120,9 @@ module type S =  sig
 
 (* Strongly connected components, processed in inverse dependency order. *)
   val scc_kont : (elt0 list -> 'a -> 'a) -> 'a -> elt0 list -> t -> 'a
+  val scc_kont_succs :
+    (elt0 list -> 'a -> 'a) -> 'a -> elt0 list ->
+    (elt0 -> Elts.t) -> 'a
 
 (* Is the parent relation of a hierarchy *)
   val is_hierarchy : Elts.t -> t -> bool

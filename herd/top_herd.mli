@@ -68,18 +68,28 @@ module TestResult : sig
       undefined execution, or an execution carrying [badflag] when one is
       configured. *)
 
-  type ('conc, 'sets, 'rels) execution
+  type ('conc, 'state, 'sets, 'rels, 'event) execution
 
-  val concrete : ('conc, 'sets, 'rels) execution -> 'conc
+  val concrete : ('conc, 'state, 'sets, 'rels, 'event) execution -> 'conc
 
-  val passes_check : ('conc, 'sets, 'rels) execution -> bool
+  val final_state : ('conc, 'state, 'sets, 'rels, 'event) execution -> 'state
+  (** Per-execution final state, restricted to displayed locations and faults.
+      It may include registers omitted from the aggregate outcomes. *)
+
+  val passes_check : ('conc, 'state, 'sets, 'rels, 'event) execution -> bool
   (** Whether the execution satisfies the test proposition. *)
 
-  val flags : ('conc, 'sets, 'rels) execution -> Flag.Set.t
+  val check_result :
+    ('conc, 'state, 'sets, 'rels, 'event) execution -> 'event CheckResult.t
+  (** Model acceptance, carrying one witness per reached, non-skipped ordinary
+      CAT check failure, in evaluation order. *)
 
-  val sets : ('conc, 'sets, 'rels) execution -> 'sets
 
-  val relations : ('conc, 'sets, 'rels) execution -> 'rels
+  val flags : ('conc, 'state, 'sets, 'rels, 'event) execution -> Flag.Set.t
+
+  val sets : ('conc, 'state, 'sets, 'rels, 'event) execution -> 'sets
+
+  val relations : ('conc, 'state, 'sets, 'rels, 'event) execution -> 'rels
 
   type ('es, 'exec, 'stats) t =
     { event_structures : 'es list;
@@ -87,7 +97,9 @@ module TestResult : sig
 
       exec_iter : ('exec -> unit) -> 'stats
       (** [exec_iter f] iterates over a sequence of executions, applying [f] to
-          each. It then returns aggregate statistics for the test run. *)
+          each. It then returns aggregate statistics for the test run.
+          Executions are delivered immediately in exploration order. Their
+          final states may include registers omitted from aggregate outcomes. *)
     }
 
   module Make (S : SemExtra.S) : sig
@@ -98,7 +110,7 @@ module TestResult : sig
         {!TestResult} module. *)
 
     type nonrec stats = S.A.StateSet.t stats
-    type nonrec execution = (S.concrete, S.set_pp, S.rel_pp) execution
+    type nonrec execution = (S.concrete, S.A.final_state, S.set_pp, S.rel_pp, S.event) execution
     type nonrec t = (S.event_structure, execution, stats) t
 
     val count_prop : byte:MachSize.Tag.t -> S.test -> stats -> int
@@ -116,11 +128,17 @@ module Make (O: Config)(M:XXXMem.S) : sig
 
       The sequence of executions exposed by the returned result's [exec_iter]
       iterator depends on the configuration. In particular, it may be filtered
-      and capped by parameters such as [O.show] and [O.nshow]. *)
+      and capped by parameters such as [O.show] and [O.nshow].
+
+      Preparation and iterator consumption use separate, accumulated run-timer
+      scopes. Execution callbacks count towards run time and are excluded from
+      model time. The stateless RC11 model timer includes its combined
+      exploration and checking. *)
 end
 
 module type PrinterConfig = sig
   module PC : PrettyConf.S
+  module Timer : Timer.S
   val candidates : bool
   val verbose : int
   val show : PrettyConf.show
@@ -132,6 +150,16 @@ module Printer (O : PrinterConfig) (S : SemExtra.S) : sig
   type stats := TestResult.Make(S).stats
   type execution := TestResult.Make(S).execution
 
+  val dump_final_state : S.test -> S.A.final_state -> string
+  val verdict : S.constr -> stats -> string
   val pp_stats : ?time:float -> S.test -> stats -> Format.formatter -> unit
   val dump_exec_graph : Model.t -> S.test -> execution -> out_channel -> unit
+  val dump_exec_graphs :
+    Model.t -> S.test -> TestResult.Make(S).t -> out_channel -> int * stats
+  (** Buffer the data needed for graph printing, then print graphs with projected
+      final-state captions. Returns the graph count and aggregate statistics.
+
+      The run-timer scope covers exploration, graph preparation, projection and
+      rendering. [O.Timer] must be the same timer module used to run the test;
+      nested run-timer scopes are counted once. *)
 end

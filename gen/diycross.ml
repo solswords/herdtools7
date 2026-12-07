@@ -14,6 +14,7 @@
 (* "http://www.cecill.info". We also give a copy in LICENSE.txt.            *)
 (****************************************************************************)
 
+module Misc = Base.Misc
 open Gen_common
 open Printf
 
@@ -61,7 +62,7 @@ module Make (Config:Config) (M:Builder.S) =
          `diycross` cycle. Parse those arguments separately, then rebuild one
          top-level `Seq` before expansion. For example, `diycross7 A 'B|C' D` is
          treated as `A,(B|C),D`. *)
-      List.map (M.R.parse_ast Parser.main_top_level_choice) input
+      List.map (M.R.parse_ast Parser.diycross7) input
       |> fun e -> Ast.Seq e
       |> M.R.parse_expand_relaxs ~ppo:M.ppo
       |> varatom_ess

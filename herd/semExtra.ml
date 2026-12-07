@@ -96,6 +96,7 @@ module type S = sig
   type event_structure = E.event_structure
   type event_set = E.EventSet.t
   type event_rel = E.EventRel.t
+  type check_result = event CheckResult.t
 
   (* Abreviations *)
   val tr : event_rel -> event_rel
@@ -343,7 +344,7 @@ module Make(C:Config) (A:Arch_herd.S) (Act:Action.S with module A = A)
       let cst_to_pagelbl cst =
         let (>>=) = Option.bind in
         Constant.as_pte_arg cst
-        >>= Misc.str_as_label
+        >>= Base.Misc.str_as_label
         >>= fun (proc, lblname) ->
               Some (Constant.mk_sym_virtual_label_with_offset proc lblname 0)
       in
@@ -374,6 +375,7 @@ module Make(C:Config) (A:Arch_herd.S) (Act:Action.S with module A = A)
     type event_structure = E.event_structure
 
     type event_rel = E.EventRel.t
+    type check_result = event CheckResult.t
   (* Abreviations *)
     let tr = E.EventRel.transitive_closure
     let rt = E.EventRel.remove_transitive_edges

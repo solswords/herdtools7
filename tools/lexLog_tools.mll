@@ -81,6 +81,22 @@ let norm_pteval s =
   | Parsing.Parse_error
     -> assert false
 
+let strip_curly_braces s =
+  try
+    let idx0 = 1+String.index_from s 0 '{' in
+    let idx1 = String.index_from s idx0 '}' in
+    String.sub s idx0 (idx1-idx0)
+  with Not_found -> s
+
+let lex_names = function
+  | None -> StringSet.empty
+  | Some names ->
+      try
+        strip_curly_braces names
+        |> LexSplit.strings_spaces
+        |> StringSet.of_list
+      with LexSplit.Error -> assert false
+
 (* Notice about normalisation of values
  + A leading left parenthesis unambiguously specifies a pteval.
    Normalisation originates from old logs being different from new ones.
@@ -114,7 +130,7 @@ let nstates_limit = 1024
 let norm_fault =
   if O.datafault then
     fun s -> if String.starts_with ~prefix:"MMU:" s then "D-" ^ s else s
-  else Misc.identity
+  else Base.Misc.identity
 }
 
 let digit = [ '0'-'9' ]
@@ -125,6 +141,7 @@ let set = '{' (' '|','|('-'?(num|hexanum)))* '}'
 let alpha = [ 'a'-'z' 'A'-'Z']
 let pteval = '(' ([' ''_'','':''('')']|alpha|digit)+ ')'
 let name = (alpha|'_'|'.'|'$') (alpha|digit|'_'| '.')*
+let names = name (',' ' '* name)*
 let label = ('P'? num) ':' 'L' (alpha|digit)+
 let fault = (['f''F'] "ault")
 let reg = name
@@ -144,7 +161,7 @@ rule main  mk islitmus rem = parse
  | "Test" blank+ (testname as t)
     ((blank+ (name as  kind))| ("" as kind)) nl
     { incr_lineno lexbuf ;
-      let t = Misc.clean_name t in
+      let t = Base.Misc.clean_name t in
       if O.verbose > 0 then begin
         decr count ;
         if !count <= 0 then begin
@@ -250,12 +267,14 @@ and pline bds fs abs = parse
      let p = poolize loc v in
      pline (p::bds) fs abs lexbuf }
 | blank* ('~'? as neg) fault blank*
-    '(' blank* ('P'? (num as proc)) (':' (name as lbl))? blank*
+    '(' blank* ('P'? (num as proc))
+     (':' (name | '{' names '}' as lbls))? blank*
      (','((loc|new_loc) as loc) (':' alpha+)?)? blank* (* NB: skip optional tag *)
      (',' blank* (fault_type as ftype))? blank*
      (',' [^')']*)?  (* skip optional comment *)
       ')' blank* ';'
     {
+     let lbls = lex_names lbls in
      let loc,ftype = (* Resolve ambiguity if one args only *)
        match loc,ftype with
        | (None,Some v) | (Some v,None)
@@ -265,7 +284,7 @@ and pline bds fs abs = parse
        | (Some _,Some _)|(None,None)
          ->
            loc,ftype in
-     let loc = Misc.map_opt Constant.old2new loc in
+     let loc = Base.Misc.map_opt Constant.old2new loc in
      let ftype =
        if O.faulttype then
          Option.bind
@@ -274,7 +293,7 @@ and pline bds fs abs = parse
              | "kvm" -> None
              | f -> Some (norm_fault f))
        else None in
-     let f = (to_proc proc,lbl),loc,ftype in
+     let f = (to_proc proc,lbls),loc,ftype in
      let f = HashedFault.as_hashed f in
      match neg with
      | "" ->
@@ -354,7 +373,7 @@ and main_simple  mk islitmus rem = parse
           count := c_init
         end
       end ;
-      let t = Misc.clean_name t in
+      let t = Base.Misc.clean_name t in
       begin match sstate lexbuf with
       | None -> main_simple  mk islitmus rem lexbuf
       | Some (islitmusst,st) ->
@@ -419,7 +438,7 @@ let zyva main mk name lexbuf =
   | LexMisc.Error (msg,loc) ->
         Printf.eprintf "%a: Lex error %s\n"
           Pos.pp_pos loc msg ;
-        raise Misc.Exit
+        raise Base.Misc.Exit
 
 let do_read_chan main mk name chan =
   zyva main mk name (Lexing.from_channel chan)
@@ -429,7 +448,7 @@ let read_name main normalize mk name k =
     eprintf "Reading file: %s\n%!" name ;
   try
     let (is_litmus,r) =
-      Misc.input_protect
+      Base.Misc.input_protect
         (do_read_chan main mk name)
         name in
     if O.verbose > 0 then
@@ -441,10 +460,10 @@ let read_name main normalize mk name k =
     | [] -> k
     | _::_ -> normalize name is_litmus r::k
   with
-  | Misc.Fatal msg ->
+  | Base.Misc.Fatal msg ->
       eprintf "Fatal error will not be fatal after all: %s\n" msg ;
       k
-  | Misc.Exit -> k
+  | Base.Misc.Exit -> k
 
 let do_read_names main norm mk names =
   List.fold_right (read_name main norm mk) names []
@@ -473,7 +492,7 @@ let read_chan_simple name chan =
       (if is_litmus then "litmus log" else "memevents log");
   normalize name is_litmus r
 
-let read_name name = Misc.input_protect (read_chan name) name
+let read_name name = Base.Misc.input_protect (read_chan name) name
 
 let read_names names =  do_read_names main LS.normalize full_log names
 
