@@ -7,12 +7,13 @@ type graph_mode = Raw | Projected
 type args = {
   mutable inputs : string list;
   mutable output : string option;
+  mutable stdout : bool;
   mutable version : [ `ASLv0 | `ASLv1 ];
   mutable mode : graph_mode;
 }
 
 let default_args () =
-  { inputs = []; output = None; version = `ASLv1; mode = Raw }
+  { inputs = []; output = None; stdout = false; version = `ASLv1; mode = Raw }
 
 let parse_args () =
   let args = default_args () in
@@ -25,6 +26,7 @@ let parse_args () =
         ("-0", Arg.Unit (fun () -> args.version <- `ASLv0), " Parse input as ASLv0.");
         ("-1", Arg.Unit (fun () -> args.version <- `ASLv1), " Parse input as ASLv1 (default).");
         ("-o", Arg.String (fun s -> args.output <- Some s), "FILE Write dot output to FILE.");
+        ("--stdout", Arg.Unit (fun () -> args.stdout <- true), " Write dot output to stdout.");
         ( "--mode",
           Arg.Symbol
             ( [ "raw"; "projected" ],
@@ -48,6 +50,8 @@ let parse_args () =
   Arg.parse speclist set_input usage;
   let inputs = List.rev args.inputs in
   if List.is_empty inputs then raise (Arg.Bad "No input file supplied.")
+  else if args.stdout && Option.is_some args.output then
+    raise (Arg.Bad "Options --stdout and -o cannot be used together.")
   else
     let () =
       List.iter
@@ -889,6 +893,9 @@ let indexed_path path idx =
   let ext = if ext = "" then ".dot" else ext in
   sprintf "%s.%d%s" stem idx ext
 
+let default_output_path basename =
+  sprintf "%s.dot" basename
+
 let rec find_ancestor_with start relative =
   let candidate = Filename.concat start relative in
   if Sys.file_exists candidate then Some candidate
@@ -1193,19 +1200,37 @@ let main () =
   match outputs with
   | [] -> raise (Misc.Fatal "No event structure was produced.")
   | [ output ] ->
-      write_graph ~multi:false ~index:0 ~path_opt:args.output ~test output
-  | outputs ->
-      let paths =
-        match args.output with
-        | Some output -> List.mapi (fun i _ -> indexed_path output i) outputs
-        | None ->
-            List.mapi (fun i _ -> sprintf "%s.%d.dot" basename i) outputs
+      let path_opt =
+        if args.stdout then None
+        else
+          match args.output with
+          | Some output -> Some output
+          | None -> Some (default_output_path basename)
       in
-      List.iteri
-        (fun index (output, path) ->
-          write_graph ~multi:true ~index ~path_opt:(Some path) ~test output;
-          eprintf "wrote %s\n%!" path)
-        (List.combine outputs paths)
+      write_graph ~multi:false ~index:0 ~path_opt ~test output;
+      begin
+        match path_opt with
+        | Some path -> eprintf "wrote %s\n%!" path
+        | None -> ()
+      end
+  | outputs ->
+      if args.stdout then
+        List.iteri
+          (fun index output ->
+            write_graph ~multi:true ~index ~path_opt:None ~test output)
+          outputs
+      else
+        let paths =
+          match args.output with
+          | Some output -> List.mapi (fun i _ -> indexed_path output i) outputs
+          | None ->
+              List.mapi (fun i _ -> sprintf "%s.%d.dot" basename i) outputs
+        in
+        List.iteri
+          (fun index (output, path) ->
+            write_graph ~multi:true ~index ~path_opt:(Some path) ~test output;
+            eprintf "wrote %s\n%!" path)
+          (List.combine outputs paths)
 
 let () =
   try main ()
