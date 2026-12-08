@@ -115,12 +115,55 @@ def memory_reads(source):
     return [int(s, 0) for s in path.read_text().split()] if path.exists() else []
 
 
-def herd_graph(binary, source, reads, output=None):
+@dataclass(frozen=True)
+class Outcome:
+    kind: str
+    detail: str = ""
+    fields: tuple = ()
+
+
+def herd_exception_fields(text):
+    fields = []
+    for item in text.removesuffix(",").split(",") if text else []:
+        name, value = item.split(":", 1)
+        if re.fullmatch(r"-?\d+", value):
+            typed = ("int", int(value))
+        elif value in ("TRUE", "FALSE"):
+            typed = ("bool", value)
+        elif re.fullmatch(r"'[01]*'", value):
+            typed = ("bits", len(value)-2, int(value[1:-1] or "0", 2))
+        else:
+            raise ValueError(f"unsupported exception field: {item}")
+        fields.append((name, typed))
+    return tuple(sorted(fields))
+
+
+def herd_result(binary, source, output=None):
     lines = execute([binary, "--raw-records", str(source)], cwd=ROOT, output=output).splitlines()
-    if lines[:1] != ["candidate\t0"] or lines[-1:] != ["end"]:
+    return parse_herd_result(lines)
+
+
+def parse_herd_result(lines):
+    if len(lines) == 1 and lines[0].startswith("outcome\t"):
+        _, kind, detail = lines[0].split("\t", 2)
+        if kind == "error" and re.fullmatch(r"DE_[A-Z]+", detail):
+            return Outcome(kind, detail), []
+        raise ValueError(f"unsupported Herd outcome: {lines[0]}")
+    if lines[:1] != ["candidate\t0"] or lines[-1:] != ["end"] or "end" in lines[1:-1]:
         raise ValueError("expected one complete raw Herd candidate")
+    records = lines[1:-1]
+    if records and records[0].startswith("outcome\tthrow\t"):
+        detail = records[0].split("\t", 2)[2]
+        match = re.fullmatch(r"([\w-]+) \{(.*)\}", detail)
+        if not match:
+            raise ValueError(f"unsupported thrown value: {detail}")
+        return Outcome("throw", match[1], herd_exception_fields(match[2])), records[1:]
+    return Outcome("normal"), records
+
+
+def herd_graph(lines, reads):
     g = Graph()
-    records = [line.split("\t") for line in lines[1:-1]]
+    records = [line.split("\t") for line in lines]
     supplied = iter(reads)
     symbols = {}
     memory = {}
@@ -176,6 +219,9 @@ def herd_graph(binary, source, reads, output=None):
             if m:
                 d, fn, scope, name, value = m.groups()
                 g.add(int(i), (d, fn, int(scope), name, parse_value(value)))
+            elif thrown := re.fullmatch(r"([RW])0:thrown-(\d+)=\{(.*)\}", action):
+                g.add(int(i), (thrown[1], "@thrown", int(thrown[2]), "exception",
+                               herd_exception_fields(thrown[3])))
             elif action.startswith("Branching("):
                 g.add(int(i), ("branch", "", 0, action, None))
             else:
@@ -193,7 +239,7 @@ def lisp_string(path):
     return '"' + str(path).replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-def acl_graph(args, source, tmp, reads):
+def acl_result(args, source, tmp, reads):
     ast = tmp / "ast.lsp"
     command = [args.aslref, "--print-lisp", "--no-exec", str(source)]
     if args.keep_output:
@@ -208,7 +254,8 @@ def acl_graph(args, source, tmp, reads):
 (set-inhibit-output-lst (quote (warning)))
 (b* ((- (cw "~%UNIT-BEGIN~%"))
      ((mv res orac) (unit-run (@ :static-env) (@ :ast) (quote ({" ".join(map(str, reads))})) orac))
-     (- (cw "UNIT-END ~x0~%" res)))
+     (- (unit-print-outcome res))
+     (- (cw "UNIT-END~%")))
   (mv nil orac))
 '''
     if args.keep_output:
@@ -216,11 +263,39 @@ def acl_graph(args, source, tmp, reads):
     out = execute([args.acl2], input=script, cwd=ASL,
                   output=tmp / "acl2.log" if args.keep_output else None,
                   env={**os.environ, "ACL2_PROJECTS": str(ASL / "PROJECT_DIRS")})
-    chunk = re.search(r"^UNIT-BEGIN\n(.*?)^UNIT-END \(:EV_NORMAL :UNIT-COMPLETE\)", out, re.M | re.S)
+    chunk = re.search(r"^UNIT-BEGIN\n(.*?)^UNIT-END$", out, re.M | re.S)
     if "ACL2 Error" in out or not chunk:
         raise ValueError(f"ACL2 evaluation failed:\n{out[-3000:]}")
+    records, marker, terminal = chunk[1].partition("OUTCOME ")
+    if not marker:
+        raise ValueError(f"missing ACL2 outcome: {chunk[1][-1000:]}")
+    lines = terminal.splitlines()
+    if lines[0].startswith("error "):
+        match = re.match(r"error (DE_[A-Z]+):", lines[0])
+        if not match:
+            raise ValueError(f"unclassified ACL2 error: {terminal.strip()}")
+        return Outcome("error", match[1]), []
+    graph_lines = records.splitlines()
+    if graph_lines[:1] != ["UNIT-GRAPH"]:
+        raise ValueError("missing ACL2 graph for completed or throwing execution")
+    if lines == ["normal"]:
+        return Outcome("normal"), graph_lines[1:]
+    if lines[0].startswith("throw "):
+        fields = []
+        for field_line in lines[1:]:
+            parts = field_line.split()
+            if len(parts) < 4 or parts[0] != "FIELD":
+                raise ValueError(f"unsupported ACL2 exception field: {field_line}")
+            _, name, kind, *values = parts
+            typed = (kind, *(values if kind == "bool" else map(int, values)))
+            fields.append((name, typed))
+        return Outcome("throw", lines[0][6:], tuple(sorted(fields))), graph_lines[1:]
+    raise ValueError(f"unsupported ACL2 outcome: {terminal.strip()}")
+
+
+def acl_graph(lines):
     g = Graph()
-    for line in chunk[1].splitlines():
+    for line in lines:
         fields = line.split()
         if not fields:
             continue
@@ -240,6 +315,17 @@ def acl_graph(args, source, tmp, reads):
             raise ValueError(f"unexpected ACL2 record: {line}")
     g.validate()
     return g
+
+
+def compare_results(acl, herd, reads, body):
+    a_result, a_records = acl
+    h_result, h_records = herd
+    if a_result != h_result:
+        return f"outcome ACL2 {a_result}; Herd {h_result}"
+    if a_result.kind == "error":
+        return None
+    a, h = acl_graph(a_records), herd_graph(h_records, reads)
+    return compare(a.body(), h.body()) if body and a_result.kind == "normal" else compare(a, h)
 
 
 def main():
@@ -267,11 +353,13 @@ def main():
                 workdir = tempfile.TemporaryDirectory()
             with workdir as tmp:
                 reads = memory_reads(source)
-                a = acl_graph(args, source.resolve(), Path(tmp), reads)
-                h = herd_graph(args.aslgraph, source.resolve(), reads,
+                a = acl_result(args, source.resolve(), Path(tmp), reads)
+                h = herd_result(args.aslgraph, source.resolve(),
                                Path(tmp) / "herd.tsv" if args.keep_output else None)
-            diff = compare(a.body(), h.body()) if args.body else compare(a, h)
+            diff = compare_results(a, h, reads, args.body)
             status = "DIFF" if diff else "PASS"
+            if not diff and a[0].kind == "error":
+                diff = f"matching {a[0].kind} {a[0].detail} (outcome only)"
         except (ValueError, OSError, KeyError, subprocess.TimeoutExpired) as error:
             status, diff = "ERROR", str(error)
         print(f"{status} {source.name}" + (f"  {diff}" if diff else ""), flush=True)

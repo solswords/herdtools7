@@ -32,6 +32,29 @@
        (- (cw "ASL-EDGE ~x0 ~x1 ~x2~%" edge.source edge.label edge.target)))
     (unit-print-edges (cdr edges))))
 
+(define unit-print-throw-fields ((fields val-imap-p))
+  :measure (acl2-count fields)
+  (b* (((when (omap::emptyp fields)) nil)
+       ((mv name value) (omap::head fields))
+       (- (val-case value
+            :v_int (cw "FIELD ~s0 int ~x1~%" name value.val)
+            :v_bool (cw "FIELD ~s0 bool ~s1~%" name (if value.val "TRUE" "FALSE"))
+            :v_bitvector (cw "FIELD ~s0 bits ~x1 ~x2~%" name value.len value.val)
+            :otherwise (cw "UNSUPPORTED-FIELD ~s0~%" name))))
+    (unit-print-throw-fields (omap::tail fields))))
+
+(define unit-print-outcome ((result eval_result-p))
+  (eval_result-case result
+    :ev_normal (cw "OUTCOME normal~%")
+    :ev_error (cw "OUTCOME error ~s0~%" result.desc)
+    :ev_throwing
+    (b* (((unless result.throwdata) (cw "UNSUPPORTED implicit throw~%"))
+         ((throwdata thrown) result.throwdata)
+         (- (cw "OUTCOME throw ~s0~%" thrown.ty)))
+      (val-case thrown.val
+        :v_record (unit-print-throw-fields thrown.val.rec)
+        :otherwise (cw "UNSUPPORTED exception value~%")))))
+
 (define unit-run ((tenv static_env_global-p) (ast ast-p) (reads true-listp) orac)
   (b* ((env (make-env :local (empty-local-env) :global (make-global-env :static tenv)))
        ((mv (evo env) orac) (eval_globals env ast))
@@ -39,11 +62,12 @@
        (context (initial-graph-context reads))
        ((mv result orac context)
         (eval_subprogram-graph env main nil nil :clk *main-initial-clock*))
-       ((unless (eval_result-case result :ev_normal))
+       ((when (eval_result-case result :ev_error))
         (mv result orac))
        ((when (graph-context->memory-reads context))
         (mv (ev_error "Unused external reads" reads nil) orac))
        (frag (graph-context->fragment context))
+       (- (cw "UNIT-GRAPH~%"))
        (- (unit-print-nodes (execution-fragment->nodes frag)))
        (- (unit-print-edges (execution-fragment->edges frag))))
-    (mv (ev_normal :unit-complete) orac)))
+    (mv result orac)))
