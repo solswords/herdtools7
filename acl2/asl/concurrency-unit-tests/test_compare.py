@@ -22,6 +22,36 @@ class ComparisonTests(unittest.TestCase):
         right.edges.add((0, "data", 2))
         self.assertIsNotNone(compare(left, right))
 
+    def test_equal_values_keep_positional_dependencies(self):
+        # Both candidate graphs have the same events and ordering. Only the
+        # correspondence between actual reads and formal writes changes.
+        nodes = {0: ("R", "main", 0, "left", 7), 1: ("R", "main", 0, "right", 7),
+                 2: ("W", "f", 1, "x", 7), 3: ("W", "f", 1, "y", 7)}
+        order = {(i, "po", j) for i in (0, 1) for j in (2, 3)}
+        expected = Graph(nodes, order | {(0, "data", 2), (1, "data", 3)})
+        crossed = Graph(nodes, order | {(0, "data", 3), (1, "data", 2)})
+        self.assertIsNotNone(compare(crossed, expected))
+
+    def test_tuple_valued_slot_preserves_shape_and_order(self):
+        normal = Outcome("normal")
+        acl = (normal, ["ASL-TUPLE 3 W f 1 return-0 [2,[-1,3]]"])
+        def herd(value):
+            return (normal, ["node\t8\tW0:f.0.return-0=" + value])
+        self.assertIsNone(compare_results(acl, herd("{2,{-1,3}}"), [], False))
+        for different in ("{2,-1,3}", "{{-1,3},2}"):
+            self.assertIsNotNone(compare_results(acl, herd(different), [], False))
+        bits = (normal, ["ASL-BITS 3 W f 1 return-0 2 1"])
+        self.assertIsNotNone(compare_results(bits, herd("{2,1}"), [], False))
+
+    def test_tuple_components_preserve_bit_width_and_type(self):
+        normal = Outcome("normal")
+        acl = (normal, ['ASL-TUPLE 1 W f 0 saved [true,1,{"bits":[3,1]}]'])
+        def candidate(value):
+            return (normal, ["node\t1\tW0:f.0.saved=" + value])
+        self.assertIsNone(compare_results(acl, candidate("{TRUE,1,'001'}"), [], False))
+        for value in ("{1,1,'001'}", "{TRUE,1,'1'}", "{TRUE,1,1}"):
+            self.assertIsNotNone(compare_results(acl, candidate(value), [], False))
+
     def test_missing_repeated_access(self):
         node = ("R", "main", 0, "x", 1)
         self.assertIsNotNone(compare(Graph({1: node, 2: node}), Graph({3: node})))

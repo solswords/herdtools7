@@ -57,7 +57,8 @@ visible and fail the comparison.
   and branch events. Neither mode checks normal return values separately, fragment
   output sets, register ports, or memory-model relations.
 - The supported cases use a single raw candidate, integer and bitvector
-  local accesses, and plain memory primitives with concrete addresses. For
+  local accesses, nested tuple values containing integers, bitvectors or booleans,
+  and plain memory primitives with concrete addresses. For
   the read fixture, a supplied integer binds the fresh Herd read symbol and
   its `ToBV` constraint determines the bitvector written to the return slot.
   The runner rejects unsupported constraints and actions. Programs depending
@@ -92,7 +93,7 @@ Use full mode to include the top-level return-slot events:
 | `procedure-fallthrough`, `procedure-bare-return` | A procedure completes without producing a return value. |
 | `throw-before-return`, `uncaught-return` | A throwing callee produces no normal result. Main catches the throw in the first case; the second checks the terminal type, payload, and graph through the throw. |
 
-## Results from the original 11 fixtures
+## Original 11 fixtures before scalar return support
 
 The body comparisons for empty execution, scalar declaration, dependent
 assignment, overwrite, parallel operands, repeated reads, scalar return, and
@@ -105,8 +106,37 @@ a raw memory write agree. Three body comparisons expose implementation gaps:
 | `memory-read.asl` | Both evaluators read the supplied value 42 at width 8. Herd also writes and reads the primitive's return slot. |
 
 Full mode additionally exposes Herd's write and read of `main.return-0` in
-each of those fixtures. The full-mode failures are expected at the current stage of
-the ACL2 interpreter.
+each of those historical comparisons. The concurrent evaluator now emits the
+scalar slot write in the ASL callee and the matching read at the call site,
+including the harness call to `main`. Primitive result slots remain outstanding.
+
+## Argument and tuple-result fragments
+
+Run the feature fixtures in full mode with
+`python3 run.py cases/argument-*.asl cases/tuple-*.asl`.
+The runner checks labeled edges as well as events:
+swapping two dependencies can leave all event labels and values identical.
+
+| Fixtures (common prefix omitted) | What the full graph distinguishes |
+| --- | --- |
+| `argument-` fragments, surrounding-expression, conditional-fragment | A conditional actual with an evaluated guard and literal arms, multiple outputs for one actual, a literal with empty outputs, equal-valued reads from different locations, an unused formal, and an enclosing operand that must stay outside the call. |
+| `argument-` nested-calls, procedure | Two sibling calls with distinct frames, swapped source names, and procedure formal writes even with no result. |
+| `argument-` parameters, parameters-only, literal-parameter, shared-parameter-source | Separate actuals for two widths and two bitvectors, parameters with no ordinary arguments, a constant width, and two reads of one local split between the parameter and argument lists. |
+| `tuple-` no-arguments, positional-fragments, mixed-widths | Callee-local inputs with no actuals, a constant result, multiple outputs for one component, independent equal values, reversed positions, and integer and bitvector slots. |
+| `tuple-` leading-middle-discards, all-discard, component-calls | Skipping first, interior or all slots. A discarded component containing a call still evaluates its producer. See `tuple-call-results` for trailing discard. |
+| `tuple-` call-declaration, assignment-swap, as-argument, nested-component | Binding by declaration, overwriting the same locals used as actuals, passing a tuple as one ordinary argument, and destructuring a nested component in a second declaration. |
+| `tuple-` forwarded-call, stored-return, stored-mixed, mixed-return-paths | Returning a tuple-valued expression, including heterogeneous fields, and reaching both a syntactic tuple return and a stored-value return in the same function. |
+| `tuple-` repeated-calls, recursive-call | Equal results from different invocations, consumption of different positions, and use of a caller local alongside a child result after recursion. |
+| `argument-abrupt`, `tuple-abrupt-component`, `tuple-caught-then-retried` | A middle expression throws. The later marker call, normal result and consumer writes must be absent. The full comparison exposes differences in events retained before the throw. The caught case then consumes a fresh pair from a second invocation of the same function. |
+
+The ASL `SReturn` rule dispatches on the *syntax* of the return expression.
+In the checked-out Herd backend, `return (x, y);` writes two numbered slots.
+Both `return saved;` and `return pair(x, y);` write one tuple-valued slot
+when the expression produces a pair. Herd can read that slot more than once
+during destructuring. For a direct tuple return with all positions discarded,
+Herd emits the component writes and no slot reads. These distinctions matter
+when reconciling the concurrent interface with ACL2's sequential singleton
+list containing a tuple. [ASL rules](../../../asllib/doc/asl.spec)
 
 ## Additional language coverage
 

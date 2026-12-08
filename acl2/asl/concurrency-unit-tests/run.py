@@ -161,6 +161,27 @@ def parse_herd_result(lines):
     return Outcome("normal"), records
 
 
+def tuple_value(text):
+    def component(value):
+        if isinstance(value, bool):
+            return ("bool", value)
+        if isinstance(value, dict) and set(value) == {"bits"}:
+            width, bits = value["bits"]
+            if type(width) is int and type(bits) is int and 0 <= bits and bits.bit_length() <= width:
+                return (width, bits)
+            raise ValueError(f"invalid bitvector: {value!r}")
+        if type(value) is int:
+            return value
+        if isinstance(value, list):
+            return ("tuple", tuple(component(item) for item in value))
+        raise ValueError(f"unsupported tuple component: {value!r}")
+
+    items = json.loads(text)
+    if not isinstance(items, list):
+        raise ValueError(f"expected a tuple: {text}")
+    return component(items)
+
+
 def herd_graph(lines, reads):
     g = Graph()
     records = [line.split("\t") for line in lines]
@@ -200,6 +221,13 @@ def herd_graph(lines, reads):
         symbols[m[1]] = (width, symbols[m[3]] % (1 << width))
 
     def parse_value(value):
+        if value.startswith("{"):
+            # Herd prints tuples with braces. Record field syntax remains unsupported.
+            items = value.replace("{", "[").replace("}", "]")
+            items = items.replace("TRUE", "true").replace("FALSE", "false")
+            items = re.sub(r"'([01]*)'", lambda m: json.dumps(
+                {"bits": [len(m[1]), int(m[1] or "0", 2)]}), items)
+            return tuple_value(items)
         if value in symbols:
             return symbols[value]
         if re.fullmatch(r"'[01]+'", value):
@@ -302,6 +330,9 @@ def acl_graph(lines):
         if fields[0] == "ASL-NODE":
             _, i, d, fn, scope, name, value = fields
             g.add(int(i), (d, fn, int(scope), name, int(value)))
+        elif fields[0] == "ASL-TUPLE":
+            _, i, d, fn, scope, name, value = fields
+            g.add(int(i), (d, fn, int(scope), name, tuple_value(value)))
         elif fields[0] == "ASL-BITS":
             _, i, d, fn, scope, name, width, value = fields
             g.add(int(i), (d, fn, int(scope), name, (int(width), int(value))))

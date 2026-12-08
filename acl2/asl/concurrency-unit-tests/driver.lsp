@@ -2,6 +2,23 @@
 (include-book "../concurrent-interp")
 (include-book "../toplevel")
 
+;; Emit tuple-valued storage and slots as JSON. Bitvectors carry their width.
+(defines unit-print-tuple-value
+  (define unit-print-tuple-value ((x val-p))
+    :measure (val-count x)
+    (val-case x
+      :v_int (cw "~x0" x.val)
+      :v_bool (cw "~s0" (if x.val "true" "false"))
+      :v_bitvector (cw "{\"bits\":[~x0,~x1]}" x.len x.val)
+      :v_array (progn$ (cw "[") (unit-print-tuple-items x.arr) (cw "]"))
+      :otherwise (cw "UNSUPPORTED")))
+  (define unit-print-tuple-items ((x vallist-p))
+    :measure (vallist-count x)
+    (if (atom x) nil
+      (progn$ (unit-print-tuple-value (car x))
+              (and (consp (cdr x)) (cw ","))
+              (unit-print-tuple-items (cdr x))))))
+
 ;; Emit records for the deterministic scalar fragment covered by this suite.
 ;; Unsupported action shapes are a harness error, never an omitted event.
 (define unit-print-node ((node graph-node-p))
@@ -15,6 +32,9 @@
         (cw "ASL-UNSUPPORTED ~x0~%" node))
        ((graph-call-scope scope) n.scope))
     (val-case n.value
+      :v_array (progn$ (cw "ASL-TUPLE ~x0 ~s1 ~s2 ~x3 ~s4 " n.id dir scope.function scope.id n.identifier)
+                       (unit-print-tuple-value n.value)
+                       (cw "~%"))
       :v_bitvector (cw "ASL-BITS ~x0 ~s1 ~s2 ~x3 ~s4 ~x5 ~x6~%"
                        n.id dir scope.function scope.id n.identifier n.value.len n.value.val)
       :v_int (cw "ASL-NODE ~x0 ~s1 ~s2 ~x3 ~s4 ~x5~%"
@@ -61,7 +81,7 @@
        ((evo main) (find_main tenv))
        (context (initial-graph-context reads))
        ((mv result orac context)
-        (eval_subprogram-graph env main nil nil :clk *main-initial-clock*))
+        (with-consumed-return (eval_subprogram-graph env main nil nil :clk *main-initial-clock*)))
        ((when (eval_result-case result :ev_error))
         (mv result orac))
        ((when (graph-context->memory-reads context))
