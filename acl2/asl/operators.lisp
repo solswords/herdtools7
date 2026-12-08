@@ -110,7 +110,7 @@
     ((:div   :v_int :v_int)
      :when (and (< 0 v2.val)
                 (eql (mod v1.val v2.val) 0))
-                                 (ev_normal (v_int (/ v1.val v2.val))))
+     (ev_normal (v_int (/ v1.val v2.val))))
     ((:divrm :v_int :v_int)      
      :when (< 0 v2.val)          (ev_normal (v_int (floor v1.val v2.val))))
     ((:mod   :v_int :v_int)      
@@ -144,10 +144,10 @@
     ((:sub :v_real :v_real)    (ev_normal (v_real (- v1.val v2.val))))
     ((:rdiv :v_real :v_real)
      :when (not (eql v2.val 0))
-                                 (ev_normal (v_real (/ v1.val v2.val))))
+     (ev_normal (v_real (/ v1.val v2.val))))
     ((:pow  :v_real :v_int)
      :when (not (and (eql v1.val 0) (< v2.val 0)))
-                                 (ev_normal (v_real (expt v1.val v2.val))))
+     (ev_normal (v_real (expt v1.val v2.val))))
     ;; real -> real -> bool      
     ((:eq :v_real :v_real)    (ev_normal (v_bool (eql v1.val v2.val))))
     ((:ne   :v_real :v_real)    (ev_normal (v_bool (not (eql v1.val v2.val)))))
@@ -174,30 +174,30 @@
      :when (eql v1.len v2.len)    (ev_normal (v_bitvector* v1.len
                                                            (- v1.val v2.val))))
     ((:bv_concat :v_bitvector :v_bitvector)
-                                  (ev_normal (v_bitvector (+ v1.len v2.len)
-                                                          ;; FIXME check order?
-                                                          (logapp v2.len v2.val v1.val))))
+     (ev_normal (v_bitvector (+ v1.len v2.len)
+                             ;; FIXME check order?
+                             (logapp v2.len v2.val v1.val))))
     ;; bits -> integer -> bits
     ((:add :v_bitvector :v_int)  (ev_normal (v_bitvector* v1.len
-                                                           (+ v1.val v2.val))))
+                                                          (+ v1.val v2.val))))
     ((:sub :v_bitvector :v_int) (ev_normal (v_bitvector* v1.len
-                                                           (- v1.val v2.val))))
+                                                         (- v1.val v2.val))))
     ;; string -> string -> bool
     ((:eq :v_string :v_string) (ev_normal (v_bool (equal v1.val v2.val))))
     ((:ne   :v_string :v_string) (ev_normal (v_bool (not (equal v1.val v2.val)))))
 
     ;; * -> * -> string
     ((:str_concat - -)                 (ev_normal (v_string (concatenate 'string
-                                                                     (val-to-string v1)
-                                                                     (val-to-string v2)))))
+                                                                         (val-to-string v1)
+                                                                         (val-to-string v2)))))
     
     ;; enum -> enum -> bool
     ((:eq :v_label :v_label)   (ev_normal (v_bool (equal v1.val v2.val))))
     ((:ne   :v_label :v_label)   (ev_normal (v_bool (not (equal v1.val v2.val)))))
     ;;  Failure
-    (-                            (ev_error "Unsupported binop" (list (binop-fix op)
-                                                                      (val-fix v1)
-                                                                      (val-fix v2)) nil))))
+    (-                            (ev_error "DE_BO: Unsupported binop" (list (binop-fix op)
+                                                                             (val-fix v1)
+                                                                             (val-fix v2)) nil))))
 
 
 (fty::def-enumcase unop-case unop-p)

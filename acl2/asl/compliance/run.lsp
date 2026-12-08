@@ -6,6 +6,7 @@
 
 (b* ((token (@ :compliance-token))
      (- (cw "~%~s0 BEGIN~%" token))
+     (orac (acl2::update-oracle-mode 1 orac))
      ((mv result orac) (run (@ :static-env) (@ :ast)))
      ;; This added newline belongs to the protocol, not the ASL output.
      (- (cw "~%~s0 END~%" token))

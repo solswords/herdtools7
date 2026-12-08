@@ -1055,7 +1055,7 @@ implementations do.</p>"
                       (if (and (< 0 v2.val)
                                (eql (mod v1.val v2.val) 0))
                           (ev_normal (v_int (floor v1.val v2.val)))
-                          (ev_error "Unsupported binop" (list :div
+                          (ev_error "DE_BO: Unsupported binop" (list :div
                                                               (val-fix v1)
                                                               (val-fix v2))
                                     nil)))))
@@ -1159,7 +1159,7 @@ implementations do.</p>"
                   (sum
                    (enumerate-possible-values sat-config 20 (+ v1.len v2.len))))
                (ev_normal (v_bitvector sum (logapp v2.len v2.val v1.val))))
-           (ev_error "Unsupported binop" (list :bv_concat (val-fix v1) (val-fix v2)) nil)))
+           (ev_error "DE_BO: Unsupported binop" (list :bv_concat (val-fix v1) (val-fix v2)) nil)))
   :hints (("Goal" :expand ((eval_binop :bv_concat v1 v2)))))
 
 (fgl::def-fgl-rewrite shl-enumerate-shft
@@ -1172,7 +1172,7 @@ implementations do.</p>"
                   (sat-config (fgl::make-fgl-ipasir-config))
                   (v2.val (enumerate-possible-values sat-config 70 v2.val)))
                (ev_normal (v_int (ash v1.val v2.val))))
-             (ev_error "Unsupported binop"
+             (ev_error "DE_BO: Unsupported binop"
                        (list :shl (val-fix v1) (val-fix v2))
                        nil)))
   :hints (("Goal" :expand ((eval_binop :shl v1 v2)))))
@@ -1187,7 +1187,7 @@ implementations do.</p>"
                   (sat-config (fgl::make-fgl-ipasir-config))
                   (v2.val (enumerate-possible-values sat-config 70 v2.val)))
                (ev_normal (v_int (ash v1.val (- v2.val)))))
-             (ev_error "Unsupported binop"
+             (ev_error "DE_BO: Unsupported binop"
                        (list :shr (val-fix v1) (val-fix v2))
                        nil)))
   :hints (("Goal" :expand ((eval_binop :shr v1 v2)))))

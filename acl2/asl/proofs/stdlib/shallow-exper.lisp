@@ -129,7 +129,7 @@
                   ((:v_bitvector :v_bitvector)
                    (ev_normal (v_bitvector (+ x.len y.len)
                                            (logapp* y.len y.val x.val))))
-                  (& (ev_error "Unsupported binop" (list :bv_concat x y)))))
+                  (& (ev_error "DE_BO: Unsupported binop" (list :bv_concat x y)))))
          :hints(("Goal" :in-theory (enable eval_binop
                                            logapp*)))))
 

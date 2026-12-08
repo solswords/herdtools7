@@ -224,7 +224,7 @@
                ;; (integerp (/ n.val m.val))
                )
     :normal-cond (integerp (/ n.val m.val))
-    :nonnormal-res (b* ((err0 (EV_ERROR "Unsupported binop"
+    :nonnormal-res (b* ((err0 (EV_ERROR "DE_BO: Unsupported binop"
                                         (LIST :DIV (VAL-FIX N) (VAL-FIX M))
                                         NIL))
                         (backtrace (ev_error->backtrace

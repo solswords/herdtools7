@@ -63,8 +63,8 @@ The comparisons are:
 
 `info` and `error_line` are not compared: diagnostics and source-location
 reporting differ between the tools. No error-description heuristic substitutes
-for a missing error code. Tests using `ARBITRARY` can disagree because the two
-interpreters choose different permitted values; these remain visible as failures.
+for a missing error code. The Lisp runner sets the oracle to deterministic mode
+before evaluating the program so that `ARBITRARY` uses default values.
 
 `mode: no-exec` tests are reported as `SKIP`. They concern parsing, typechecking,
 or static semantics, which this interpreter delegates to ASLRef. They are not
