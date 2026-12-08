@@ -1351,10 +1351,24 @@ return an error."
 (defconst *dummy-position* (make-posn :fname "<none>" :lnum 0 :bol 0 :cnum 0))
 
 
+;; A graph annotation always has its ordinary evaluator form last.
+;; Save the erased source for existing derivative interpreters as well.
+(defun erase-graph-annotations (x)
+  (declare (xargs :mode :program))
+  (cond ((atom x) x)
+        ((eq (car x) 'quote) x)
+        ((member-eq (car x) '(with-graph-access with-graph-composition
+                              with-graph-memory with-prepared-write))
+         (erase-graph-annotations (car (last x))))
+        (t (cons (erase-graph-annotations (car x))
+                 (erase-graph-annotations (cdr x))))))
+
 (defmacro save-form (name form)
-  `(progn
-     (defconst ,name ',form)
-     ,form))
+  (let ((sequential (erase-graph-annotations form)))
+    `(progn
+       (defconst *asl-graph-interpreter-template* ',form)
+       (defconst ,name ',sequential)
+       ,sequential)))
 
 (acl2::def-b*-binder evoo
   :parents (asl-interpreter-functions)
@@ -1690,8 +1704,10 @@ be updated since expressions can include function calls."
            :e_literal (evo_normal (expr_result (v_of_literal desc.val) env)) ;; SemanticsRule.ELit
            :e_var (b* ((look (env-find desc.name env)))
                     (env_result-case look ;; SemanticsRule.EVar
-                      :lk_local (evo_normal (expr_result look.val env))
-                      :lk_global (evo_normal (expr_result look.val env))
+                      :lk_local (with-graph-access :read :local desc.name look.val
+                                  (evo_normal (expr_result look.val env)))
+                      :lk_global (with-graph-access :read :global desc.name look.val
+                                  (evo_normal (expr_result look.val env)))
                       :lk_notfound (evo_error "Variable not found"
                                               desc (list (list pos
                                                                (local-env->storage (env->local env))
@@ -1709,17 +1725,19 @@ be updated since expressions can include function calls."
              (:band (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                       (val-case v1.val
                         :v_bool (if v1.val.val
-                                    (b* (((evoo (expr_result v2)) (eval_expr v1.env desc.arg2))
+                                    (b* (((evoo (expr_result v2)) (with-graph-composition :aslctrl (eval_expr v1.env desc.arg2)))
                                          ((evob val) (eval_binop desc.op v1.val v2.val)))
                                       (evo_normal (expr_result val v2.env)))
-                                  (evo_normal (expr_result (v_bool nil) v1.env)))
+                                  (with-graph-composition :aslctrl
+                                    (evo_normal (expr_result (v_bool nil) v1.env))))
                         :otherwise (evo_error "DE_BO: First argument of && evaluated to non-boolean"
                                               desc (list pos)))))
              (:bor (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                      (val-case v1.val
                        :v_bool (if v1.val.val
-                                   (evo_normal (expr_result (v_bool t) v1.env))
-                                 (b* (((evoo (expr_result v2)) (eval_expr v1.env desc.arg2))
+                                   (with-graph-composition :aslctrl
+                                    (evo_normal (expr_result (v_bool t) v1.env)))
+                                 (b* (((evoo (expr_result v2)) (with-graph-composition :aslctrl (eval_expr v1.env desc.arg2)))
                                       ((evob val) (eval_binop desc.op v1.val v2.val)))
                                    (evo_normal (expr_result val v2.env))))
                        :otherwise (evo_error "DE_BO: First argument of || evaluated to non-boolean"
@@ -1727,10 +1745,11 @@ be updated since expressions can include function calls."
              (:impl (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                       (val-case v1.val
                         :v_bool (if v1.val.val
-                                    (b* (((evoo (expr_result v2)) (eval_expr v1.env desc.arg2))
+                                    (b* (((evoo (expr_result v2)) (with-graph-composition :aslctrl (eval_expr v1.env desc.arg2)))
                                          ((evob val) (eval_binop desc.op v1.val v2.val)))
                                       (evo_normal (expr_result val v2.env)))
-                                  (evo_normal (expr_result (v_bool t) v1.env)))
+                                  (with-graph-composition :aslctrl
+                                    (evo_normal (expr_result (v_bool t) v1.env))))
                         :otherwise (evo_error "DE_BO: First argument of ==> evaluated to non-boolean"
                                               desc (list pos)))))
              ;;all other ops
@@ -1772,7 +1791,7 @@ be updated since expressions can include function calls."
                 ((evo choice) (val-case test.val
                                 :v_bool (ev_normal (if test.val.val desc.then desc.else))
                                 :otherwise (ev_error "bad test in e_cond" test.val (list pos)))))
-             (evtailcall (eval_expr test.env choice)))
+             (evtailcall (with-graph-composition :aslctrl (eval_expr test.env choice))))
            :e_getarray ;; sol
            (b* (((evoo (expr_result arr)) (eval_expr env desc.base))
                 ((evoo (expr_result idx)) (eval_expr arr.env desc.index))
@@ -2184,7 +2203,8 @@ see the local environment in any returned object.</p>
             (env1 (change-env env :local (empty-local-env)))
             ((evoo limit) (eval_limit env1 f.recurse_limit))
             ((evo &) (check_recurse_limit env1 name limit)))
-         (subprogram_body-case f.body
+         (with-graph-memory name vparams vargs env
+          (subprogram_body-case f.body
            :sb_asl (b* ((arg-names (typed_identifierlist->names f.args))
                         (param-names (maybe-typed_identifierlist->names f.parameters))
                         (env2 (declare_local_identifiers env1 arg-names vargs))
@@ -2207,7 +2227,7 @@ see the local environment in any returned object.</p>
                                                                     (change-env bodyres.env :local (empty-local-env))
                                                                     :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))))
            :sb_primitive (b* (((evo primres) (eval_primitive name vparams vargs)))
-                           (evo_normal (func_result primres (env->global env)))))))
+                           (evo_normal (func_result primres (env->global env))))))))
 
 
      (define prepare_lexpr ((env env-p) (lx lexpr-p)
@@ -2271,8 +2291,10 @@ pattern for assigning @('<base>.<field>') is:</p>
            :le_discard (evo_normal (env-fix env))
            :le_var (b* ((envres (env-assign lx.name v env)))
                      (env_result-case envres
-                       :lk_local (evo_normal envres.val)
-                       :lk_global (evo_normal envres.val)
+                       :lk_local (with-graph-access :write :local lx.name v
+                                   (evo_normal envres.val))
+                       :lk_global (with-graph-access :write :global lx.name v
+                                   (evo_normal envres.val))
                        :lk_notfound (evo_error "assign to undeclared variable" lx (list pos))))
            :le_slice (b* ((rbase (expr_of_lexpr lx.base))
                           ((evoo (expr_result rbv)) (eval_expr env rbase))
@@ -2372,13 +2394,14 @@ global) environment."
          (stmt_desc-case s
            :s_pass (evo_normal (continuing env))
            :s_seq (b* (((evs env) (eval_stmt env s.first)))
-                    (evtailcall (eval_stmt env s.second)))
+                    (evtailcall (with-graph-composition :aslpo (eval_stmt env s.second))))
            :s_decl
            (b* (((unless s.expr) (evo_error "uninitialized declaration" s (list pos)))
                 ((evoo (expr_result v)) (eval_expr env s.expr)))
              (local_decl_item-case s.item
                :ldi_var (b* ((env (declare_local_identifier v.env s.item.name v.val)))
-                          (evo_normal (continuing env)))
+                          (with-graph-access :write :local s.item.name v.val
+                            (evo_normal (continuing env))))
                :ldi_tuple (val-case v.val
                             :v_array (if (eql (len v.val.arr) (len s.item.names))
                                          (b* ((env (declare_local_identifiers v.env s.item.names v.val.arr)))
@@ -2390,11 +2413,12 @@ global) environment."
                          (global-env->static (env->global env))))
                 ((evoo (expr_result v)) (eval_expr env s.expr)))
              (if olderp
-                 (b* (((evoo new-env) (eval_lexpr v.env s.lexpr v.val)))
+                 (b* (((evoo new-env) (with-graph-composition :asldata (eval_lexpr v.env s.lexpr v.val))))
                    (evo_normal (continuing new-env)))
                (b* (((evoo target) (prepare_lexpr v.env s.lexpr))
                     ((evo new-env) (assign-prepared-lexpr v.env target v.val)))
-                 (evo_normal (continuing new-env)))))
+                 (with-prepared-write target v.env v.val
+                   (evo_normal (continuing new-env))))))
            :s_call (b* (((call c) s.call)
                         ((evoo (exprlist_result cres)) (eval_call c.name env c.params c.args pos)))
                      (evo_normal (continuing cres.env)))
@@ -2425,7 +2449,7 @@ global) environment."
                                          :otherwise (ev_error "Non-boolean test result in s_cond"
                                                               s.test (list pos))))
                         (next (if testval s.then s.else)))
-                     (evtailcall (eval_block test.env next)))
+                     (evtailcall (with-graph-composition :aslctrl (eval_block test.env next))))
            :s_assert (b* (((evoo (expr_result assert)) (eval_expr env s.expr)))
                        (val-case assert.val
                          :v_bool (if assert.val.val

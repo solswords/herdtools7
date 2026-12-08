@@ -83,3 +83,72 @@ Both of these test builds leave `*.t` files under their subdirectories,
 which can disrupt dune-based testing of herdtools and asllib. Run
 `make clean` in both test subdirectories to fix this.
 
+
+Concrete ASL execution graphs
+-----------------------------
+
+Include `concurrent-interp` to use the experimental graph evaluator. For
+example, in package ASL with the oracle stobj bound, the following evaluates
+one statement and returns three values.
+
+```lisp
+(eval_stmt-graph env stmt :clk clk :orac orac
+                 :context (initial-graph-context memory-reads))
+```
+
+The values are the usual evaluation result, the updated oracle, and the graph
+context. Start each independent execution with a fresh context. Read the graph
+with `graph-context->fragment`. Its `nodes`, `edges`, and `outputs` fields
+represent sets. A node has the form `(id direction scope identifier value)`.
+For a raw memory access, scope is `:memory`, the identifier is a concrete byte
+address, and the ASL bitvector value retains the access width. An edge has the
+form `(source label target)`. Ordered composition connects each left output to
+every right node and exposes exactly the right outputs, even when the right
+graph is empty. Parallel composition takes the union of the outputs.
+
+Local scopes have the form `(function-name call-id)`. Direct evaluation outside
+a subprogram uses `:entry`. Calls and events share a monotonically increasing
+supply, and returning or throwing restores the caller's scope. The numerical
+IDs carry no ordering semantics. Herd numbers invocations per function and
+also records the processor. This interpreter currently describes one execution
+on one thread.
+
+The implemented rules cover identifier reads, scalar declarations and
+assignments (including the prepared scalar target in the development ASL
+revision), independent ordinary binary operands, conditional expressions,
+short-circuit operators, conditional statements, and statement sequencing.
+The concurrent interpreter recognizes the pseudo-architecture names
+`read_memory` and `write_memory` after subprogram lookup and arity checking,
+including declarations with ASL fallback bodies. These names are reserved in
+this mode. Addresses are 64-bit bitvectors and supported widths in bits are
+8, 16, 32, 64 and 128. Each read consumes an unsigned integer of the requested
+width from `memory-reads`. An exhausted list or out-of-range value gives an
+evaluation error. Writes emit events. A read after a write still takes its
+value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
+
+### Current differences and coverage limits
+
+- Graph generation is partial. The evaluator can return a normal ASL result
+  for a construct whose graph annotations are incomplete. In particular,
+  formal parameter writes, synthetic return slots, per-result dependencies,
+  destructuring, compound l-values, collection fields, loop bookkeeping,
+  patterns, type checks, and exception handling still need rule-by-rule work.
+  The existing sequential treatment of tuple returns also applies here.
+  Fragments collected before an interpreter error are diagnostic.
+- Conditional edges implement the specification's `ordered_ctrl`. Herd can
+  insert a branch/commit event or use its backend ternary operation. The raw
+  memory operations currently collect argument outputs into one data
+  dependency. Herd identifies address ports and distinguishes access
+  annotations. Architectural register accesses, extended memory primitives,
+  and those annotations remain to be implemented. This book operates before
+  `asl.cat` and does not construct reads-from edges.
+- The sequential generator erases the graph annotations before saving the
+  command used by the existing trace and arbvals generators. The sequential
+  signatures, oracle handling, primitive dispatch and return conventions are
+  preserved. Loading `interp` additionally defines the erasure function and
+  saves the annotated template. The generated concurrent recursion is admitted
+  in logic mode. Guard verification and a general theorem relating graph
+  evaluation to sequential evaluation are outstanding.
+
+Certify `concurrent-interp-tests` for executable examples on both assignment
+paths, repeated calls, conditional outputs, and external memory values.
