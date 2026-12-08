@@ -31,7 +31,7 @@
  (libraries unix herdtools)
  (wrapped true)
  (modules
-  (:standard \ herd cli itimer))
+  (:standard \ herd cli itimer aslgraph))
  (modules_without_implementation
   AArch64Sig
   action
@@ -53,3 +53,10 @@
   (libdir as herd))
  (section share)
  (package herdtools7))
+
+(executable
+ (name aslgraph)
+ (public_name aslgraph7)
+ (package herdtools7)
+ (modules aslgraph)
+ (libraries unix herdtools herd_core))

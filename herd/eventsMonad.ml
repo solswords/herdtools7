@@ -1781,6 +1781,12 @@ Monad type:
     type evt_struct = E.event_structure
     type output = VC.cnstrnts * evt_struct
 
+    let get_output_t et k =
+      let (_,(es,_)) = et { id = 0; sub = 0; } in
+      List.fold_left
+        (fun k (_,vcl,evts) -> (vcl,evts)::k)
+        k (Evt.elements es)
+
     let get_output_check check et k =
       let ((_,eiid),(es,_)) = et (0,0) in
       List.fold_left
