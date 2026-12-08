@@ -159,3 +159,33 @@
 
 (assert-event (run-graph-test-tuple-call :dev))
 (assert-event (run-graph-test-tuple-call :eac2))
+
+;; Equal-valued arms distinguish the selected read by location and event ID.
+;; Check the ASL control edge directly, independently of Herd's branch events.
+(local
+ (define graph-test-selected-arm ((take-then booleanp) orac)
+   (b* ((pos *dummy-position*)
+        (env (declare_local_identifier (graph-test-env :dev) "guard" (v_bool take-then)))
+        (env (declare_local_identifier env "left" (v_int 7)))
+        (env (declare_local_identifier env "right" (v_int 7)))
+        (choice (expr (e_cond (expr (e_var "guard") pos)
+                              (expr (e_var "left") pos)
+                              (expr (e_var "right") pos)) pos))
+        (context (initial-graph-context nil))
+        ((mv res orac context) (eval_expr-graph env choice :clk 5))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case res :ev_normal)
+              (equal (expr_result->val (ev_normal->res res)) (v_int 7))
+              (equal g.nodes (list (list 0 :read :entry "guard" (v_bool take-then))
+                                   (list 1 :read :entry (if take-then "left" "right") (v_int 7))))
+              (equal g.edges '((0 :aslctrl 1)))
+              (equal g.outputs '(1)))
+         orac))))
+
+(local
+ (define run-graph-test-selected-arm ((take-then booleanp))
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-selected-arm take-then orac) ok))))
+
+(assert-event (run-graph-test-selected-arm t))
+(assert-event (run-graph-test-selected-arm nil))

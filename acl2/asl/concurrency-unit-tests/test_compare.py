@@ -52,6 +52,15 @@ class ComparisonTests(unittest.TestCase):
         for value in ("{1,1,'001'}", "{TRUE,1,'1'}", "{TRUE,1,1}"):
             self.assertIsNotNone(compare_results(acl, candidate(value), [], False))
 
+    def test_boolean_access_values(self):
+        normal = Outcome("normal")
+        for value, other, integer in (("TRUE", "FALSE", "1"), ("FALSE", "TRUE", "0")):
+            acl = (normal, [f"ASL-BOOL 1 R probe 0 flag {value}"])
+            for candidate in (value, other, integer):
+                herd = (normal, [f"node\t4\tR0:probe.2.flag={candidate}"])
+                self.assertEqual(compare_results(acl, herd, [], False) is None,
+                                 candidate == value)
+
     def test_missing_repeated_access(self):
         node = ("R", "main", 0, "x", 1)
         self.assertIsNotNone(compare(Graph({1: node, 2: node}), Graph({3: node})))

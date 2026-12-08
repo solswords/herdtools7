@@ -221,6 +221,8 @@ def herd_graph(lines, reads):
         symbols[m[1]] = (width, symbols[m[3]] % (1 << width))
 
     def parse_value(value):
+        if value in ("TRUE", "FALSE"):
+            return ("bool", value == "TRUE")
         if value.startswith("{"):
             # Herd prints tuples with braces. Record field syntax remains unsupported.
             items = value.replace("{", "[").replace("}", "]")
@@ -330,6 +332,11 @@ def acl_graph(lines):
         if fields[0] == "ASL-NODE":
             _, i, d, fn, scope, name, value = fields
             g.add(int(i), (d, fn, int(scope), name, int(value)))
+        elif fields[0] == "ASL-BOOL":
+            _, i, d, fn, scope, name, value = fields
+            if value not in ("TRUE", "FALSE"):
+                raise ValueError(f"invalid boolean: {value}")
+            g.add(int(i), (d, fn, int(scope), name, ("bool", value == "TRUE")))
         elif fields[0] == "ASL-TUPLE":
             _, i, d, fn, scope, name, value = fields
             g.add(int(i), (d, fn, int(scope), name, tuple_value(value)))

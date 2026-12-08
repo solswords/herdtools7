@@ -37,6 +37,8 @@
                        (cw "~%"))
       :v_bitvector (cw "ASL-BITS ~x0 ~s1 ~s2 ~x3 ~s4 ~x5 ~x6~%"
                        n.id dir scope.function scope.id n.identifier n.value.len n.value.val)
+      :v_bool (cw "ASL-BOOL ~x0 ~s1 ~s2 ~x3 ~s4 ~s5~%"
+                  n.id dir scope.function scope.id n.identifier (if n.value.val "TRUE" "FALSE"))
       :v_int (cw "ASL-NODE ~x0 ~s1 ~s2 ~x3 ~s4 ~x5~%"
                  n.id dir scope.function scope.id n.identifier n.value.val)
       :otherwise (cw "ASL-UNSUPPORTED ~x0~%" node))))

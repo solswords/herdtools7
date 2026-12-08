@@ -56,7 +56,7 @@ visible and fail the comparison.
   remaining events. It still checks callee return slots, local accesses,
   and branch events. Neither mode checks normal return values separately, fragment
   output sets, register ports, or memory-model relations.
-- The supported cases use a single raw candidate, integer and bitvector
+- The supported cases use a single raw candidate, integer, boolean and bitvector
   local accesses, nested tuple values containing integers, bitvectors or booleans,
   and plain memory primitives with concrete addresses. For
   the read fixture, a supplied integer binds the fresh Herd read symbol and
@@ -137,6 +137,24 @@ during destructuring. For a direct tuple return with all positions discarded,
 Herd emits the component writes and no slot reads. These distinctions matter
 when reconciling the concurrent interface with ACL2's sequential singleton
 list containing a tuple. [ASL rules](../../../asllib/doc/asl.spec)
+
+## Conditional and loop boundaries
+
+| Fixtures | What to inspect |
+| --- | --- |
+| `conditional-elsif-paths`, `conditional-no-else-merge` | An `elsif` guard call runs only after a false first guard. A false condition with no else leaves the old binding available after the join. |
+| `conditional-expression-{skips,takes}-throw`, `conditional-guard-throws` | A throwing call makes evaluation of an unselected arm observable. A throw from the guard bypasses both statement arms. |
+| `short-circuit-{and,or,implies}-paths` | Each operator skips one distinguishable probe call and executes two others, one returning false and one true. A downstream integer result consumes all three booleans. |
+| `for-{to,downto}-{empty,singleton}`, `for-downto-cross-zero`, `for-bound-snapshot` | Reversed and equal endpoints in both directions, a descending loop through zero, and a body that changes the variable used to compute the end bound. An empty range still has index and guard events in Herd. |
+| `while-exact-limit`, `repeat-exact-limit`, `while-zero-limit-false` | Guard calls expose the final failed while test and the first repeat test after the body. A false entry guard exits a while loop with limit zero. |
+| `repeat-zero-limit`, `for-limit-exhausted`, `nested-loop-limit-reset` | The first repeat iteration needs budget. A for loop can exhaust its budget before reaching its endpoint. The inner while receives a fresh budget on each outer iteration. Dynamic-error comparisons check only the code. |
+| `nested-loop-return`, `repeat-return-before-test`, `while-guard-throws`, `repeat-body-throws` | Return from an inner loop, return before the first until test, throw on a later while test, and a caught throw from a repeat body. Marker calls and subsequent reads expose which work took place. |
+
+The ACL2 regression book also evaluates both outcomes of a conditional whose
+arms read different locations containing the same value. It checks the exact
+guard-to-read control edge and the selected read as the sole fragment output.
+This assertion runs independently of the differential comparison with Herd's
+branch events. [ACL2 regression book](../concurrent-interp-tests.lisp)
 
 ## Additional language coverage
 
