@@ -1150,11 +1150,32 @@ let raw_output (cs, es) =
     rfm = None;
   }
 
+(* The ordinary entry point raises on an uncaught throw. Keep the outcome
+   in this candidate until its constraints and events have been extracted. *)
+let run_raw_entry static_env main_name ast =
+  let open GraphInterpreter in
+  let ( let* ) = GraphBackend.bind_seq in
+  let pos = Asllib.ASTUtils.dummy_annotated in
+  let* env = build_genv [] eval_expr static_env ast in
+  let env = IEnv.incr_pending_calls ~pos main_name env in
+  let* result = eval_subprogram env main_name pos ~params:[] ~args:[] in
+  match result with
+  | Normal ([v], _) -> GraphBackend.appl_data (read_value_from v) Result.ok
+  | Normal (vs, _) ->
+      let open Asllib.Error in
+      fatal_unknown_pos (BadArity (Dynamic, main_name, 1, List.length vs))
+  | Throwing ((v, _, _), ty, _) -> GraphBackend.return (Error (ty, v))
+  | Cutoff -> GraphBackend.return (Ok (GraphBackend.v_of_int 0))
+
 (* Read the semantic relations directly. DOT materializes a display order
    from instruction indices and can elide edges during rendering. *)
-let write_raw_records index (cs, es) =
+let write_raw_records index (outcome, cs, es) =
   let module E = GraphSem.E in
   printf "candidate\t%d\n" index;
+  (match outcome with
+   | Ok _ -> ()
+   | Error (ty, value) ->
+       printf "outcome\tthrow\t%s %s\n" ty (GraphBackend.debug_value value));
   let constraints = String.trim (GraphSem.M.VC.pp_cnstrnts cs) in
   if constraints <> "" then printf "constraints\t%S\n" constraints;
   E.EventSet.iter
@@ -1221,11 +1242,21 @@ let main () =
   in
   GraphBackend.current_ii := ii;
   GraphBackend.current_poi := ii.GraphSem.A.program_order_index;
+  if args.raw_records then begin
+    match GraphSem.M.get_outputs_with_values
+            (run_raw_entry static_env main_name ast) with
+    | executions -> List.iteri write_raw_records executions
+    | exception Asllib.Error.ASLException error ->
+        let open Asllib.Error in
+        (match ErrorCode.of_error error with
+         | Some (ErrorCode.Dynamic _ as code) ->
+             printf "outcome\terror\t%s\n" (ErrorCode.to_string code)
+         | _ -> raise (ASLException error))
+  end else
   let outputs =
     GraphSem.M.get_output_t (GraphInterpreter.run_typed static_env main_name ast) []
     |> List.rev
   in
-  if args.raw_records then List.iteri write_raw_records outputs else
   let outputs =
     match args.mode with
     | Raw -> List.map raw_output outputs

@@ -88,4 +88,19 @@ module type Config = sig
   (** Whether the selected ASL revision is EAC2 or earlier. *)
 end
 
-module Make (B : Backend.S) (C : Config) : S with module B = B
+module Make (B : Backend.S) (C : Config) : sig
+  include S with module B = B
+
+  (** Lower-level entry points for clients that inspect a throwing result. *)
+  val build_genv :
+    (AST.identifier * B.value) list ->
+    (IEnv.env -> AST.expr -> (B.value * IEnv.env) maybe_exception B.m) ->
+    StaticEnv.global -> AST.t -> IEnv.global B.m
+
+  val eval_subprogram :
+    IEnv.global -> AST.identifier -> unit AST.annotated ->
+    params:B.value B.m list -> args:B.value B.m list ->
+    (value_read_from list * IEnv.global) maybe_exception B.m
+
+  val read_value_from : value_read_from -> B.value B.m
+end

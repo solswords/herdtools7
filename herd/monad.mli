@@ -394,6 +394,7 @@ module type S =
     type evt_struct
     type output = VC.cnstrnts * evt_struct
 
+    val get_outputs_with_values : 'a t -> ('a * VC.cnstrnts * evt_struct) list
     val get_output_t : 'a t -> output list -> output list
 
     (* Generic, i.e. apply transformation to output *)

@@ -1787,6 +1787,10 @@ Monad type:
         (fun k (_,vcl,evts) -> (vcl,evts)::k)
         k (Evt.elements es)
 
+    let get_outputs_with_values et =
+      let _, (es, _) = et { id = 0; sub = 0; } in
+      Evt.elements es
+
     let get_output_check check et k =
       let ((_,eiid),(es,_)) = et (0,0) in
       List.fold_left
