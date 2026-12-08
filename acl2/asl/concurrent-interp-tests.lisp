@@ -112,3 +112,50 @@
          (with-local-stobj orac
            (mv-let (ok orac) (graph-test-conditional orac) ok))))
 (assert-event (run-graph-test-conditional))
+
+;; The sequential result of a tuple-returning function remains a singleton
+;; array. Its graph has two distinct slots; assigning only the second reads
+;; that slot in the callee and writes the selected local in the caller.
+(local
+ (define graph-test-tuple-call ((revision asl1-revision-p) orac)
+   (b* ((pos *dummy-position*)
+        (two (expr (e_literal (l_int 2)) pos))
+        (five (expr (e_literal (l_int 5)) pos))
+        (pair (expr (e_tuple (list two five)) pos))
+        (fn (make-func :name "pair" :subprogram_type :st_function
+                       :body (sb_asl (stmt (s_return pair) pos))))
+        (static (make-static_env_global :asl1_revision revision
+                                        :subprograms (list (cons "pair" (make-func-ses :fn fn)))))
+        (env (make-env :global (make-global-env :static static) :local (empty-local-env)))
+        (env (declare_local_identifier env "selected" (v_int 0)))
+        (rhs (expr (e_call (make-call :name "pair" :call_type :st_function)) pos))
+        (target (lexpr (le_destructuring
+                        (list (lexpr (le_discard) pos) (lexpr (le_var "selected") pos))) pos))
+        (assign (stmt (s_assign target rhs) pos))
+        ((mv seq orac) (eval_subprogram env "pair" nil nil :clk 5))
+        (context (initial-graph-context nil))
+        ((mv direct orac produced) (eval_subprogram-graph env "pair" nil nil :clk 5))
+        ((mv res orac context) (eval_stmt-graph env assign :clk 5))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (equal direct seq)
+              (eval_result-case seq :ev_normal)
+              (equal (func_result->vals (ev_normal->res seq))
+                     (list (v_array (list (v_int 2) (v_int 5)))))
+              (equal (graph-context->return-values produced) (list (v_int 2) (v_int 5)))
+              (eval_result-case res :ev_normal)
+              (equal g.nodes
+                     (list (list 1 :write '("pair" 0) "return-0" (v_int 2))
+                           (list 2 :write '("pair" 0) "return-1" (v_int 5))
+                           (list 3 :read '("pair" 0) "return-1" (v_int 5))
+                           (list 4 :write :entry "selected" (v_int 5))))
+              (equal g.outputs '(4))
+              (member-equal '(3 :asldata 4) g.edges))
+         orac))))
+
+(local
+ (define run-graph-test-tuple-call ((revision asl1-revision-p))
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-tuple-call revision orac) ok))))
+
+(assert-event (run-graph-test-tuple-call :dev))
+(assert-event (run-graph-test-tuple-call :eac2))

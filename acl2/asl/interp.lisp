@@ -1357,8 +1357,14 @@ return an error."
   (declare (xargs :mode :program))
   (cond ((atom x) x)
         ((eq (car x) 'quote) x)
-        ((member-eq (car x) '(with-graph-access with-graph-composition
-                              with-graph-memory with-prepared-write))
+        ;; Graph-only b* bindings disappear from the sequential clique.
+        ((and (consp (car x)) (eq (caar x) 'graph-bind))
+         (erase-graph-annotations (cdr x)))
+        ((member-eq (car x) '(with-assignment-graph with-declaration-writes
+                              with-tuple-return with-call-result with-formal-graphs
+                              with-primitive-actuals with-empty-parts
+                              with-graph-access with-graph-composition
+                              with-graph-memory with-consumed-return with-scalar-return with-prepared-write))
          (erase-graph-annotations (car (last x))))
         (t (cons (erase-graph-annotations (car x))
                  (erase-graph-annotations (cdr x))))))
@@ -2105,10 +2111,15 @@ from the evaluations."
        :returns (mv (res exprlist_eval_result-p) new-orac)
        :measure (nats-measure clk 0 (exprlist-count e) 0)
        (b* (((when (atom e))
-             (evo_normal (exprlist_result nil env)))
+             (with-empty-parts (evo_normal (exprlist_result nil env))))
+            (graph-bind prior (graph-context->fragment context))
+            (graph-bind context (change-graph-context context :fragment (make-execution-fragment)))
             ((evoo (expr_result first)) (eval_expr env (car e)))
+            (graph-bind head (graph-context->fragment context))
+            (graph-bind context (change-graph-context context :fragment (compose-fragments prior nil head)))
             (env first.env)
-            ((evoo (exprlist_result rest)) (eval_expr_list env (cdr e))))
+            ((evoo (exprlist_result rest)) (eval_expr_list env (cdr e)))
+            (graph-bind context (change-graph-context context :parts (cons head (graph-context->parts context)))))
          (evo_normal (exprlist_result (cons first.val rest.val) rest.env))))
 
      (define eval_call ((name identifier-p)
@@ -2129,8 +2140,12 @@ local scope from the environment."
        :measure (nats-measure clk 0 (+ (exprlist-count params)
                                        (exprlist-count args)) 0)
        :returns (mv (res exprlist_eval_result-p) new-orac)
-       (b* (((evoo (exprlist_result vparams)) (eval_expr_list env params))
+       (b* ((graph-bind deferred (graph-context->defer-reads context))
+            (graph-bind context (change-graph-context context :defer-reads nil))
+            ((evoo (exprlist_result vparams)) (eval_expr_list env params))
+            (graph-bind parameters (graph-context->parts context))
             ((evoo (exprlist_result vargs)) (eval_expr_list vparams.env args))
+            (graph-bind context (change-graph-context context :parameters parameters :arguments (graph-context->parts context) :fragment (make-execution-fragment)))
             (env vargs.env)
             ;; note: we check our fixed recursion limit here because this is where
             ;; the measure will decrease provided that they haven't been exceeded
@@ -2138,7 +2153,8 @@ local scope from the environment."
             ((when (zp clk))
              (evo_error "DE_LE: Recursion limit ran out" (identifier-fix name) (list (posn-fix pos))))
             ((evbind sub-res)
-             (eval_subprogram sub-env name vparams.val vargs.val :clk (1- clk))))
+             (with-call-result deferred
+               (eval_subprogram sub-env name vparams.val vargs.val :clk (1- clk)))))
          (eval_result-case sub-res
            :ev_normal (b* (((func_result subprog-eval) sub-res.res)
                            ;; (vals (read_value_from subprog-eval.val))
@@ -2209,7 +2225,8 @@ see the local environment in any returned object.</p>
                         (param-names (maybe-typed_identifierlist->names f.parameters))
                         (env2 (declare_local_identifiers env1 arg-names vargs))
                         (env3 (declare_local_identifiers env2 param-names vparams))
-                        ((evbind bodyres) (eval_stmt env3 f.body.stmt)))
+                        ((evbind bodyres) (with-formal-graphs arg-names vargs param-names vparams
+                                             (eval_stmt env3 f.body.stmt))))
 ;;; NOTE: To strictly comply with the ASL reference manual
 ;;; we should leave the throwing env alone. But it gets
 ;;; stripped out by env-pop-stack in eval_call, and it's
@@ -2226,8 +2243,9 @@ see the local environment in any returned object.</p>
                                                                     :env
                                                                     (change-env bodyres.env :local (empty-local-env))
                                                                     :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))))
-           :sb_primitive (b* (((evo primres) (eval_primitive name vparams vargs)))
-                           (evo_normal (func_result primres (env->global env))))))))
+           :sb_primitive (with-primitive-actuals
+                          (b* (((evo primres) (eval_primitive name vparams vargs)))
+                           (evo_normal (func_result primres (env->global env)))))))))
 
 
      (define prepare_lexpr ((env env-p) (lx lexpr-p)
@@ -2405,20 +2423,24 @@ global) environment."
                :ldi_tuple (val-case v.val
                             :v_array (if (eql (len v.val.arr) (len s.item.names))
                                          (b* ((env (declare_local_identifiers v.env s.item.names v.val.arr)))
-                                           (evo_normal (continuing env)))
+                                           (with-declaration-writes s.item.names v.val.arr
+                                             (evo_normal (continuing env))))
                                        (evo_error "tuple length mismatch" s (list pos)))
                             :otherwise (evo_error "local declaration type mismatch" s (list pos)))))
            :s_assign
            (b* ((olderp (version-eac2-or-before
                          (global-env->static (env->global env))))
+                (graph-bind deferred (defer-call-reads-p s.lexpr s.expr))
+                (graph-bind context (change-graph-context context :defer-reads deferred))
                 ((evoo (expr_result v)) (eval_expr env s.expr)))
-             (if olderp
+             (with-assignment-graph deferred s.lexpr v.val v.env
+              (if olderp
                  (b* (((evoo new-env) (with-graph-composition :asldata (eval_lexpr v.env s.lexpr v.val))))
                    (evo_normal (continuing new-env)))
                (b* (((evoo target) (prepare_lexpr v.env s.lexpr))
                     ((evo new-env) (assign-prepared-lexpr v.env target v.val)))
                  (with-prepared-write target v.env v.val
-                   (evo_normal (continuing new-env))))))
+                   (evo_normal (continuing new-env)))))))
            :s_call (b* (((call c) s.call)
                         ((evoo (exprlist_result cres)) (eval_call c.name env c.params c.args pos)))
                      (evo_normal (continuing cres.env)))
@@ -2439,9 +2461,11 @@ global) environment."
                          ;; function may return either N values or 1, depending on the form
                          ;; of return statement that it reached.
                          (b* (((evoo (exprlist_result xr)) (eval_expr_list env x.exprs)))
-                           (evo_normal (returning (list (v_array xr.val)) (env->global xr.env))))
+                           (with-tuple-return xr.val
+                             (evo_normal (returning (list (v_array xr.val)) (env->global xr.env)))))
                          :otherwise (b* (((evoo (expr_result xr)) (eval_expr env s.expr)))
-                                      (evo_normal (returning (list xr.val) (env->global xr.env))))))
+                                      (with-scalar-return xr.val
+                                        (evo_normal (returning (list xr.val) (env->global xr.env)))))))
 
            :s_cond (b* (((evoo (expr_result test)) (eval_expr env s.test))
                         ((evo testval) (val-case test.val

@@ -103,8 +103,8 @@ represent sets. A node has the form `(id direction scope identifier value)`.
 For a raw memory access, scope is `:memory`, the identifier is a concrete byte
 address, and the ASL bitvector value retains the access width. An edge has the
 form `(source label target)`. Ordered composition connects each left output to
-every right node and exposes exactly the right outputs, even when the right
-graph is empty. Parallel composition takes the union of the outputs.
+every right node and exposes the right outputs. Sequencing an event-free
+statement preserves the preceding program-order boundary. Parallel composition takes the union of the outputs.
 
 Local scopes have the form `(function-name call-id)`. Direct evaluation outside
 a subprogram uses `:entry`. Calls and events share a monotonically increasing
@@ -130,10 +130,10 @@ value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
 
 - Graph generation is partial. The evaluator can return a normal ASL result
   for a construct whose graph annotations are incomplete. In particular,
-  formal parameter writes, synthetic return slots, per-result dependencies,
-  destructuring, compound l-values, collection fields, loop bookkeeping,
+  primitive return slots, compound l-values, collection fields, loop bookkeeping,
   patterns, type checks, and exception handling still need rule-by-rule work.
-  The existing sequential treatment of tuple returns also applies here.
+  Direct calls retain the sequential singleton-array value for tuple returns.
+  The graph context also records the scoped return slots.
   Fragments collected before an interpreter error are diagnostic.
 - Conditional edges implement the specification's `ordered_ctrl`. Herd can
   insert a branch/commit event or use its backend ternary operation. The raw
@@ -152,3 +152,126 @@ value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
 
 Certify `concurrent-interp-tests` for executable examples on both assignment
 paths, repeated calls, conditional outputs, and external memory values.
+
+### Status as of 2026-12-08
+
+At revision `49f9d3c5e`, the shared evaluator generates a guard-verified
+concurrent recursion. The sequential expansion was checked for equality with
+the pre-annotation evaluator command at `f8ad92848`. That check establishes
+what the generator emits. It does not establish that erasing the result of a
+concurrent *execution* recovers the sequential result.
+
+| Evidence | What it establishes |
+| --- | --- |
+| ACL2 certification | The concurrent book and its regression book certified. The regressions exercise local scope identity, scalar assignments on both interpreter paths, fragment outputs, and external memory reads. |
+| Original 11 differential fixtures | Eight body graphs agreed. The three body differences involved a branch event, a primitive return slot, and formal-argument or return-slot accesses. All 11 full graphs differed at least at the return from `main`. |
+| Return-boundary fixtures | Both procedure bodies agreed for fallthrough and bare return. Forwarded and parallel scalar returns exposed missing synthetic slot accesses. For an uncaught `Signal {payload = 17}`, both backends agreed on the payload, but only Herd emitted the synthetic write of the exception. The full throw comparison reports `DIFF`. |
+| Limits of the evidence | A normal body comparison removes `main.return-0` and incident edges. A throw comparison checks the full graph. Matching dynamic errors establish agreement on the error code only. The harness can also stop before comparison on unsupported values, actions, or symbolic constraints. |
+
+The working tree contains 39 ASL fixtures, including seven return-boundary
+fixtures that are untracked at this revision. The results above come from
+separate recorded runs. They are not a pass rate for all 39 fixtures.
+The harness README gives the commands, comparison contract, and feature
+inventory. [Differential tests](concurrency-unit-tests/README.md)
+
+### Scalar return results
+
+Full graphs match Herd for `empty`, `scalar-return`, `forwarded-return`,
+`parallel-returns`, `independent-return`, `procedure-fallthrough`, and
+`procedure-bare-return`. The caught and uncaught throw fixtures have no
+result slot for the throwing callee. Both still report a missing synthetic
+exception write. Across all 39 fixtures, 13 full graphs match, two dynamic
+error codes match, 15 comparisons differ, and nine stop with harness errors.
+
+### Argument and tuple-result semantics
+
+ASL calls evaluate actuals in the existing order and retain each expression's
+fragment. In the callee, each ordinary formal and then each type parameter
+gets a write with data edges from its own actual. A direct call with supplied
+values and no actual-expression fragments still writes its formals.
+
+A syntactic tuple return writes one numbered slot per component. Returning a
+stored tuple or forwarding a call writes the resulting tuple to one slot.
+An expression call reads all slots; a destructuring assignment of a call
+result to variables and discards reads only the selected slots. For a singleton
+tuple-valued slot, each selected position reads that same slot. A tuple
+declaration first evaluates its initializer as one expression, then binds the
+names using the initializer's outputs. These follow the distinct
+`SAssignCall` and `SDecl` rules. [ASL rules](../../asllib/doc/asl.spec)
+
+The certified regression book compares the direct sequential and concurrent
+tuple-return values and checks the slot accesses and final fragment outputs
+for both development and EAC2 assignments. In the 67-fixture full run, 39
+graphs matched, two dynamic-error codes matched, 18 graphs differed, and
+eight fixtures stopped before comparison. Of the 30 `argument-*` and
+`tuple-*` fixtures, 24 full graphs matched. The remaining six exercise a
+conditional or a throw. Herd's ternary operation gives the condition a data
+edge to the formal in `argument-conditional-fragment`; the ACL2 conditional
+uses control ordering and the selected literal has no outputs. The other five
+report missing branch or synthetic exception events.
+
+### Proposed sequence to completion
+
+The target is a concrete **raw ASL execution**. Use the ASL dynamic rule as
+the authority for each language construct and the checked-out Herd backend
+for unspecified primitives. Where the two describe different graphs, record
+the rule, the observed difference, and the intended comparison. Keep explicit
+memory-read inputs and sequential event and invocation IDs throughout these
+milestones. [ASL rules](../../asllib/doc/asl.spec) · [Herd ASL backend](../../herd/ASLSem.ml)
+
+1. **Scalar returns, including the entry point (implemented for ASL bodies).** Write the returned
+   value to `return-0` in the callee's invocation scope. Carry the scoped
+   location to the consumer and emit its read there. Use the return expression's
+   outputs for the write's data dependencies. An earlier unrelated statement
+   may contribute program order. Check full graphs for `empty`, `scalar-return`,
+   `forwarded-return`, `parallel-returns`, and `independent-return`. Check that
+   fallthrough, bare return, and throw produce no result slot in the callee.
+2. **Separate fragments across calls and variable/discard destructuring (implemented).** Give each
+   argument and type parameter its own value and graph when binding formals.
+   Preserve each returned component through tuple assignment and discard.
+   Resolve the sequential evaluator's existing tuple-return convention
+   explicitly before changing either generated interface. Use repeated and
+   recursive calls to check scope restoration, and `tuple-call-results` to
+   check that consuming one component introduces only its dependencies.
+3. **Complete exceptional and conditional control flow.** Implement the
+   synthetic throw write, named-handler read, rethrow, and graph propagation
+   across unwinding. Use caught and uncaught fixtures to check effects before
+   the throw and absence of effects on skipped paths. Check conditional
+   expressions, statements, and short-circuit operators on both outcomes.
+   Specify how Herd's branch events and ternary optimization relate to ASL
+   control edges. Then implement loop-index accesses, test effects, iteration
+   order, early exits, and limits. Zero-trip and one-trip tests distinguish
+   guard evaluation from body execution.
+4. **Complete storage, structured values, and remaining expression rules.**
+   Extend the harness to represent globals, booleans, records, and arrays as
+   each becomes necessary. Evaluate global initializers with the concurrent
+   evaluator. Cover prepared l-values, array indices, slices, record and
+   collection fields, tuple declarations, patterns, and runtime type checks.
+   Use a readback or downstream assignment to expose fragment outputs. In
+   particular, check that an indexed update evaluates the index once and
+   preserves the separate dependencies of the index and replacement value.
+5. **Finish the primitive contract and concrete replay.** Compare the address
+   and write-data contributions independently, including Herd's address ports.
+   Check raw access widths and attributes, then enumerate the architectural
+   register and extended memory primitives needed by the target ASL programs.
+   Extend concrete replay for `ARBITRARY`, multiple external reads, and
+   symbolic branches. Require one satisfying valuation for the entire Herd
+   candidate and one consistent renaming of events and invocation scopes.
+   A plain store with independent address and payload reads is the first
+   port-sensitive acceptance test.
+6. **Close the rule and proof coverage.** Track each executable rule against
+   its annotation, fixture, and any justified Herd divergence. Check normal
+   return values and fragment outputs in addition to labeled graph relations.
+   Establish event-ID freshness, edge endpoints and outputs belonging to the
+   node set, and preservation of those invariants by composition. Prove
+   sequential agreement for shared semantics under matching oracle and
+   primitive choices, accounting explicitly for the graph interpreter's
+   external-memory overrides. Certify the sequential, concurrent, trace,
+   and arbvals books and run the full differential suite. Account for each
+   remaining difference by rule and each unsupported case by scope.
+
+For each increment, certify the changed books, check the erased sequential
+definition, and run the smallest differentiating fixture in full mode before
+running the wider suite. Use body mode to localize differences. Once this
+baseline is established, execution-address naming can be added as a separate
+variant and checked against the sequential-ID graph up to renaming.
