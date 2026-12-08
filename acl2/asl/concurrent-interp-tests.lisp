@@ -4,7 +4,8 @@
 
 ;; F declares x from a global a, then assigns x back to a.
 (local
- (defun graph-test-env (revision)
+ (define graph-test-env ((revision asl1-revision-p))
+   :returns (env env-p)
    (b* ((pos *dummy-position*)
         (decl (stmt (s_decl :ldk_var (ldi_var "x") nil (expr (e_var "a") pos)) pos))
         (assign (stmt (s_assign (lexpr (le_var "a") pos) (expr (e_var "x") pos)) pos))
@@ -16,8 +17,7 @@
                :local (empty-local-env)))))
 
 (local
- (defun graph-test-calls (revision orac)
-   (declare (xargs :stobjs orac :verify-guards nil))
+ (define graph-test-calls ((revision asl1-revision-p) orac)
    (b* ((env (graph-test-env revision))
         (context (initial-graph-context nil))
         ((mv r1 orac context) (eval_subprogram-graph env "F" nil nil :clk 5))
@@ -37,7 +37,7 @@
          orac))))
 
 (local
- (defun run-graph-test-calls (revision)
+ (define run-graph-test-calls ((revision asl1-revision-p))
    (with-local-stobj orac
      (mv-let (ok orac) (graph-test-calls revision orac) ok))))
 
@@ -61,8 +61,7 @@
 ;; A subprogram carrying Herd's raw-read signature dispatches through the
 ;; generated evaluator, including when its ASL fallback body is present.
 (local
- (defun graph-test-memory-call (orac)
-   (declare (xargs :stobjs orac :verify-guards nil))
+ (define graph-test-memory-call (orac)
    (b* ((ty (ty (t_bool) *dummy-position*))
         (fn (make-func :name "read_memory" :subprogram_type :st_function
                        :parameters (list (maybe-typed_identifier "N" ty))
@@ -84,7 +83,7 @@
                      (list (list 1 :read :memory 128 val))))
          orac))))
 
-(local (defun run-graph-test-memory-call ()
+(local (define run-graph-test-memory-call ()
          (with-local-stobj orac
            (mv-let (ok orac) (graph-test-memory-call orac) ok))))
 (assert-event (run-graph-test-memory-call))
@@ -92,8 +91,7 @@
 ;; The guard for a conditional expression must not capture the left operand
 ;; of an enclosing binary expression. A literal branch has no output nodes.
 (local
- (defun graph-test-conditional (orac)
-   (declare (xargs :stobjs orac :verify-guards nil))
+ (define graph-test-conditional (orac)
    (b* ((pos *dummy-position*)
         (env (declare_local_identifier (graph-test-env :dev) "b" (v_bool t)))
         (a (expr (e_var "a") pos))
@@ -110,7 +108,7 @@
               (not g.edges)
               (equal g.outputs '(0)))
          orac))))
-(local (defun run-graph-test-conditional ()
+(local (define run-graph-test-conditional ()
          (with-local-stobj orac
            (mv-let (ok orac) (graph-test-conditional orac) ok))))
 (assert-event (run-graph-test-conditional))

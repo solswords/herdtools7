@@ -25,7 +25,10 @@ python3 -B -m unittest test_compare
 
 The runner uses Python's standard library. Override the binaries with
 `--acl2`, `--aslref`, and `--aslgraph`. Each case runs in a fresh ACL2
-process. Temporary AST files are removed after the run. Add a `.asl` file to
+process. Temporary AST files are removed after the run by default. Add `--keep-output`
+to retain the typed AST, ACL2 input and log, Herd raw records, and each tool's
+stderr. The runner prints the new output directory under the working directory.
+Each case has its own numbered subdirectory, including cases that fail. Add a `.asl` file to
 `cases/` to include it in both suite runs. For a simple raw read, put the
 unsigned concrete value in a sibling `.reads` file, as in `memory-read.asl`.
 The ASL memory primitive declarations give ASLRef the signatures. Both graph
@@ -60,9 +63,9 @@ visible and fail the comparison.
   The runner rejects unsupported constraints and actions. Programs depending
   on symbolic branches or a general constraint solver are outside this suite.
   Global declaration initialization uses the existing sequential ACL2 helper.
-  The fixtures use local declarations.
+  Several coverage fixtures exercise features beyond these comparator capabilities.
 
-## Current findings
+## Results from the original 11 fixtures
 
 The body comparisons for empty execution, scalar declaration, dependent
 assignment, overwrite, parallel operands, repeated reads, scalar return, and
@@ -75,5 +78,33 @@ a raw memory write agree. Three body comparisons expose implementation gaps:
 | `memory-read.asl` | Both evaluators read the supplied value 42 at width 8. Herd also writes and reads the primitive's return slot. |
 
 Full mode additionally exposes Herd's write and read of `main.return-0` in
-every fixture. The full-mode failures are expected at the current stage of
+each of those fixtures. The full-mode failures are expected at the current stage of
 the ACL2 interpreter.
+
+## Additional language coverage
+
+The following fixtures have been statically checked with ASLRef. Differential
+outcomes are open. The failure fixtures deliberately have a reachable dynamic
+error. The current runner expects normal termination, and it does not yet
+support comparing those error paths or replaying a chosen ASL `ARBITRARY` value.
+
+| Fixtures (under `cases/`) | Behavior to inspect |
+| --- | --- |
+| `tuple-call-results`, `tuple-declaration` | Independent inputs, per-result dependencies, a discarded result, and a consumer of just the second binding. |
+| `recursive-call-frames`, `global-and-call-scope` | Nested invocation identities, restoration of caller locals, shared global writes, and a global initializer that reads another global. |
+| `indexed-assignment`, `slice-assignment` | Evaluation of an index or slice bound during an update, independently read replacement data, and a subsequent readback. |
+| `record-update`, `collection-fields` | A field update preserving a sibling field, and a multi-field collection write followed by a read in reversed field order. |
+| `short-circuit-taken`, `short-circuit-skipped`, `conditional-consumer` | A side-effecting RHS, an untaken statement arm, and a selected expression whose result feeds another binding. |
+| `for-two-iterations`, `while-zero-trip`, `repeat-once` | Index updates, repeated access identities, and placement of a loop test relative to the first body execution. |
+| `early-return`, `catch-rethrow` | A nested return, a write before a throw, skipped fallthrough, and a named handler that throws the caught value to its caller. |
+| `assertion-failure`, `loop-limit-exhausted` | Events before a failed assertion or an exhausted loop limit. |
+| `pattern-and-type-bound`, `arbitrary-branch` | Dependencies from a conversion bound and a range pattern, and control flow consuming a nondeterministic choice. |
+| `memory-address-and-data` | Independent local reads supply the address and data of an 8-bit store. Checking Herd's address-port classification requires additional comparator support. |
+
+To check fixture syntax and typing from this directory:
+
+```sh
+for f in cases/*.asl; do
+    ../../../_build/default/asllib/aslref.exe --no-exec "$f" || exit 1
+done
+```

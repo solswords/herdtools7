@@ -2,6 +2,7 @@
 """Compare concrete ACL2 and raw Herd event graphs for small ASL programs."""
 import argparse
 import json
+from contextlib import nullcontext
 from collections import Counter
 from dataclasses import dataclass, field
 import os
@@ -93,8 +94,17 @@ def compare(acl, herd):
     return None
 
 
-def execute(argv, **kwargs):
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=120, **kwargs)
+def execute(argv, *, output=None, **kwargs):
+    if output is None:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=120, **kwargs)
+    else:
+        errors = output.with_suffix(".stderr")
+        with output.open("w") as stdout, errors.open("w") as stderr:
+            p = subprocess.run(argv, stdout=stdout, stderr=stderr, text=True, timeout=120, **kwargs)
+        if p.returncode:
+            detail = errors.read_text() or output.read_text()
+            raise ValueError(f"{argv[0]} exited {p.returncode}: {detail[-3000:]}")
+        return output.read_text()
     if p.returncode:
         raise ValueError(f"{argv[0]} exited {p.returncode}: {(p.stderr or p.stdout)[-3000:]}")
     return p.stdout
@@ -105,8 +115,8 @@ def memory_reads(source):
     return [int(s, 0) for s in path.read_text().split()] if path.exists() else []
 
 
-def herd_graph(binary, source, reads):
-    lines = execute([binary, "--raw-records", str(source)], cwd=ROOT).splitlines()
+def herd_graph(binary, source, reads, output=None):
+    lines = execute([binary, "--raw-records", str(source)], cwd=ROOT, output=output).splitlines()
     if lines[:1] != ["candidate\t0"] or lines[-1:] != ["end"]:
         raise ValueError("expected one complete raw Herd candidate")
     g = Graph()
@@ -185,7 +195,11 @@ def lisp_string(path):
 
 def acl_graph(args, source, tmp, reads):
     ast = tmp / "ast.lsp"
-    ast.write_text(execute([args.aslref, "--print-lisp", "--no-exec", str(source)]))
+    command = [args.aslref, "--print-lisp", "--no-exec", str(source)]
+    if args.keep_output:
+        execute(command, output=ast)
+    else:
+        ast.write_text(execute(command))
     script = f'''
 (include-book "portcullis")
 (in-package "ASL")
@@ -197,7 +211,10 @@ def acl_graph(args, source, tmp, reads):
      (- (cw "UNIT-END ~x0~%" res)))
   (mv nil orac))
 '''
+    if args.keep_output:
+        (tmp / "input.lsp").write_text(script)
     out = execute([args.acl2], input=script, cwd=ASL,
+                  output=tmp / "acl2.log" if args.keep_output else None,
                   env={**os.environ, "ACL2_PROJECTS": str(ASL / "PROJECT_DIRS")})
     chunk = re.search(r"^UNIT-BEGIN\n(.*?)^UNIT-END \(:EV_NORMAL :UNIT-COMPLETE\)", out, re.M | re.S)
     if "ACL2 Error" in out or not chunk:
@@ -229,17 +246,30 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("files", nargs="*", type=Path)
     p.add_argument("--body", action="store_true", help="compare the induced graph without main's return slot")
+    p.add_argument("--keep-output", action="store_true",
+                   help="retain per-case files in a new directory under the current directory")
     p.add_argument("--acl2", default=os.getenv("ACL2", str(ROOT.parent / "acl2/saved_acl2")))
     p.add_argument("--aslref", default=str(ROOT / "_build/default/asllib/aslref.exe"))
     p.add_argument("--aslgraph", default=str(ROOT / "_build/default/herd/aslgraph.exe"))
     args = p.parse_args()
     failures = 0
-    for source in args.files or sorted((HERE / "cases").glob("*.asl")):
+    sources = args.files or sorted((HERE / "cases").glob("*.asl"))
+    if args.keep_output:
+        root = Path(tempfile.mkdtemp(prefix="asl-test-output-", dir=Path.cwd()))
+        print(f"Output directory: {root}", flush=True)
+    for index, source in enumerate(sources, 1):
         try:
-            with tempfile.TemporaryDirectory() as tmp:
+            if args.keep_output:
+                directory = root / f"{index:03d}-{source.stem}"
+                directory.mkdir()
+                workdir = nullcontext(directory)
+            else:
+                workdir = tempfile.TemporaryDirectory()
+            with workdir as tmp:
                 reads = memory_reads(source)
                 a = acl_graph(args, source.resolve(), Path(tmp), reads)
-                h = herd_graph(args.aslgraph, source.resolve(), reads)
+                h = herd_graph(args.aslgraph, source.resolve(), reads,
+                               Path(tmp) / "herd.tsv" if args.keep_output else None)
             diff = compare(a.body(), h.body()) if args.body else compare(a, h)
             status = "DIFF" if diff else "PASS"
         except (ValueError, OSError, KeyError, subprocess.TimeoutExpired) as error:

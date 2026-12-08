@@ -4,24 +4,45 @@
 (include-book "interp-mods")
 (local (include-book "interp-theory"))
 (acl2::set-ruler-extenders :all)
-(include-book "std/util/defaggregate" :dir :system)
 
-;; Fragments have disjoint event IDs by construction. Lists represent sets.
-(std::defaggregate execution-fragment (nodes edges outputs) :tag :fragment)
-(std::defaggregate graph-context
-  (memory-reads (next-id :default 0) scope fragment) :tag :graph-context)
+(include-book "centaur/fty/baselists" :dir :system)
+(include-book "std/typed-lists/nat-listp" :dir :system)
+(defenum graph-direction-p (:read :write))
+(defenum graph-label-p (:aslpo :asldata :aslctrl))
 
-(defun graph-edges-to (source label nodes)
+;; A scope is an entry/global/memory marker or a (function call-id) pair.
+;; The identifier field holds a storage name or a concrete memory address.
+(fty::defprod graph-call-scope
+  ((function identifier-p) (id natp)) :layout :list)
+(fty::defprod graph-node
+  ((id natp) (direction graph-direction-p) scope identifier (value val))
+  :layout :list)
+(fty::deflist graph-nodes :elt-type graph-node :true-listp t)
+(fty::defprod graph-edge
+  ((source natp) (label graph-label-p) (target natp)) :layout :list)
+(fty::deflist graph-edges :elt-type graph-edge :true-listp t)
+
+(fty::defprod execution-fragment
+  ((nodes graph-nodes) (edges graph-edges) (outputs acl2::nat-listp)))
+(fty::defprod graph-context
+  ((memory-reads true-listp) (next-id natp :default 0) scope
+   (fragment execution-fragment :default (make-execution-fragment))))
+
+(define graph-edges-to ((source natp) (label graph-label-p) (nodes graph-nodes-p))
+  :returns (edges graph-edges-p)
   (if (atom nodes) nil
-    (cons (list source label (caar nodes))
+    (cons (graph-edge source label (graph-node->id (car nodes)))
           (graph-edges-to source label (cdr nodes)))))
 
-(defun graph-cross-edges (outputs label nodes)
+(define graph-cross-edges ((outputs acl2::nat-listp) (label graph-label-p) (nodes graph-nodes-p))
+  :returns (edges graph-edges-p)
   (if (atom outputs) nil
     (append (graph-edges-to (car outputs) label nodes)
             (graph-cross-edges (cdr outputs) label nodes))))
 
-(defun compose-fragments (left label right)
+(define compose-fragments ((left execution-fragment-p) label (right execution-fragment-p))
+  :guard (or (null label) (graph-label-p label))
+  :returns (fragment execution-fragment-p)
   (b* (((execution-fragment l) left)
        ((execution-fragment r) right))
     (make-execution-fragment
@@ -29,14 +50,17 @@
      :edges (append l.edges r.edges (and label (graph-cross-edges l.outputs label r.nodes)))
      :outputs (if label r.outputs (append l.outputs r.outputs)))))
 
-(defun initial-graph-context (memory-reads)
+(define initial-graph-context ((memory-reads true-listp))
+  :returns (context graph-context-p)
   (make-graph-context :memory-reads memory-reads :scope :entry :fragment (make-execution-fragment)))
 
-(defun graph-access (dir storage name val context)
+(define graph-access ((dir graph-direction-p) storage (name identifier-p) (val val-p)
+                      (context graph-context-p))
+  :returns (new-context graph-context-p)
   (b* (((graph-context c) context)
        (id (nfix c.next-id))
        (location (if (eq storage :global) :global c.scope))
-       (node (list id dir location name val))
+       (node (graph-node id dir location name val))
        (leaf (make-execution-fragment :nodes (list node) :outputs (list id))))
     (change-graph-context context :next-id (+ 1 id)
                           :fragment (compose-fragments c.fragment
@@ -63,7 +87,7 @@
 (defmacro with-graph-call (name body)
   `(b* ((caller (graph-context->scope context))
         (id (nfix (graph-context->next-id context)))
-        (context (change-graph-context context :next-id (+ 1 id) :scope (list ,name id)))
+        (context (change-graph-context context :next-id (+ 1 id) :scope (graph-call-scope ,name id)))
         ((mv result orac context) ,body))
      (mv result orac (change-graph-context context :scope caller))))
 
@@ -147,20 +171,26 @@
 
 
 (defun add-context-return (x)
+  (declare (xargs :mode :program))
   (if (atom x) x
     (case-match x
       ((':returns vals . rest)
-       `(:returns (,@vals new-context) . ,rest))
+       `(:returns (,@vals (new-context (implies (graph-context-p context) (graph-context-p new-context)))) . ,rest))
       (& (cons (add-context-return (car x)) (add-context-return (cdr x)))))))
 
-(defun graph-memory-access (name params args env context)
+(define graph-memory-access ((name identifier-p) (params vallist-p) (args vallist-p)
+                             (env env-p) (context graph-context-p))
+  :returns (mv (res func_eval_result-p) (new-context graph-context-p))
   (b* ((readp (equal name "read_memory"))
        (width-val (car params))
        (width (and (consp params) (val-case width-val :v_int) (v_int->val width-val)))
        (addr (car args))
+       (context (graph-context-fix context))
        (reads (graph-context->memory-reads context))
        ((unless (and (equal (len params) 1)
                      (member width '(8 16 32 64 128))
+                     (consp args)
+                     (or readp (consp (cdr args)))
                      (equal (len args) (if readp 1 2))
                      (val-case addr :v_bitvector)
                      (equal (v_bitvector->len addr) 64)))
@@ -171,7 +201,7 @@
        ((unless (and (val-case val :v_bitvector) (equal (v_bitvector->len val) width)))
         (mv (ev_error "Memory write width mismatch" val nil) context))
        (id (nfix (graph-context->next-id context)))
-       (node (list id (if readp :read :write) :memory (v_bitvector->val addr) val))
+       (node (graph-node id (if readp :read :write) :memory (v_bitvector->val addr) val))
        (leaf (make-execution-fragment :nodes (list node) :outputs (list id)))
        (context (change-graph-context
                  context :next-id (+ 1 id) :memory-reads (if readp (cdr reads) reads)
@@ -207,5 +237,35 @@
       (subst (pair-suffixed (append '(asl-interpreter-mutual-recursion evo_normal pass-error evo_error
                                       evo_throwing evo-return evbind evbind-nonrec evoo evo
                                       evob evs evtailcall) fns) '-graph)))
-   (sublis subst (add-define-formals '((context 'context))
+   (sublis subst (add-define-formals '(((context graph-context-p) 'context))
                                     (add-context-return (wrap-graph-evaluator-bodies form))))))
+
+(local (in-theory (disable (tau-system))))
+(local (make-event
+        `(in-theory (disable . ,(fgetprop 'eval_expr-graph-fn 'acl2::recursivep nil (w state))))))
+
+(defun collect-graph-guard-lemmas (events)
+  (declare (xargs :mode :program))
+  (cond ((atom events) nil)
+        ((and (consp (car events)) (eq (caar events) 'std::defret-mutual))
+         (cons (car events) (collect-graph-guard-lemmas (cdr events))))
+        (t (collect-graph-guard-lemmas (cdr events)))))
+
+;; Instantiate the same list-length and resolved-type lemmas that discharge
+;; guards in the sequential clique. Keep the graph versions local.
+(local
+ (make-event
+  (b* ((defs (find-form-by-car 'defines *asl-interpreter-mutual-recursion-command*))
+       (events (cdr (member-eq '/// defs)))
+       (lemmas (collect-graph-guard-lemmas events))
+       (fns (acl2::strip-cadrs (keep-define-forms-in-list defs)))
+       (subst (pair-suffixed (append '(len-of-eval_expr_list resolved-p-of-resolve-ty) fns)
+                             '-graph)))
+    `(progn ,@(sublis subst lemmas)))))
+
+(local (include-book "centaur/bitops/ihsext-basics" :dir :system))
+(local (include-book "arithmetic/top" :dir :system))
+(local (in-theory (disable unsigned-byte-p floor mod)))
+
+(verify-guards eval_expr-graph-fn
+  :hints (("Goal" :do-not-induct t)))

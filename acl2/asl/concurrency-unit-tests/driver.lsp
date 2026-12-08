@@ -4,33 +4,35 @@
 
 ;; Emit records for the deterministic scalar fragment covered by this suite.
 ;; Unsupported action shapes are a harness error, never an omitted event.
-(defun unit-print-nodes (nodes)
+(define unit-print-node ((node graph-node-p))
+  (b* (((graph-node n) node)
+       (dir (if (eq n.direction :read) "R" "W"))
+       ((when (and (eq n.scope :memory) (natp n.identifier)
+                   (val-case n.value :v_bitvector)))
+        (cw "ASL-MEMORY ~x0 ~s1 ~x2 ~x3 ~x4~%" n.id dir n.identifier
+            (v_bitvector->len n.value) (v_bitvector->val n.value)))
+       ((unless (and (graph-call-scope-p n.scope) (stringp n.identifier)))
+        (cw "ASL-UNSUPPORTED ~x0~%" node))
+       ((graph-call-scope scope) n.scope))
+    (val-case n.value
+      :v_bitvector (cw "ASL-BITS ~x0 ~s1 ~s2 ~x3 ~s4 ~x5 ~x6~%"
+                       n.id dir scope.function scope.id n.identifier n.value.len n.value.val)
+      :v_int (cw "ASL-NODE ~x0 ~s1 ~s2 ~x3 ~s4 ~x5~%"
+                 n.id dir scope.function scope.id n.identifier n.value.val)
+      :otherwise (cw "ASL-UNSUPPORTED ~x0~%" node))))
+
+(define unit-print-nodes ((nodes graph-nodes-p))
   (if (endp nodes) nil
-    (b* (((list id dir scope name value) (car nodes))
-         (d (if (eq dir :read) "R" "W"))
-         ((when (and (eq scope :memory) (natp name) (val-case value :v_bitvector)))
-          (prog2$ (cw "ASL-MEMORY ~x0 ~s1 ~x2 ~x3 ~x4~%" id d name
-                      (v_bitvector->len value) (v_bitvector->val value))
-                  (unit-print-nodes (cdr nodes))))
-         ((when (and (consp scope) (stringp name) (val-case value :v_bitvector)))
-          (prog2$ (cw "ASL-BITS ~x0 ~s1 ~s2 ~x3 ~s4 ~x5 ~x6~%"
-                      id d (car scope) (cadr scope) name
-                      (v_bitvector->len value) (v_bitvector->val value))
-                  (unit-print-nodes (cdr nodes))))
-         ((unless (and (member-eq dir '(:read :write)) (consp scope)
-                       (stringp name) (val-case value :v_int)))
-          (cw "ASL-UNSUPPORTED ~x0~%" (car nodes)))
-         (- (cw "ASL-NODE ~x0 ~s1 ~s2 ~x3 ~s4 ~x5~%"
-                id d (car scope) (cadr scope) name (v_int->val value))))
-      (unit-print-nodes (cdr nodes)))))
+    (prog2$ (unit-print-node (car nodes))
+            (unit-print-nodes (cdr nodes)))))
 
-(defun unit-print-edges (edges)
-  (if (endp edges) nil
-    (prog2$ (cw "ASL-EDGE ~x0 ~x1 ~x2~%" (caar edges) (cadar edges) (caddar edges))
-            (unit-print-edges (cdr edges)))))
+(define unit-print-edges ((edges graph-edges-p))
+  (b* (((when (endp edges)) nil)
+       ((graph-edge edge) (car edges))
+       (- (cw "ASL-EDGE ~x0 ~x1 ~x2~%" edge.source edge.label edge.target)))
+    (unit-print-edges (cdr edges))))
 
-(defun unit-run (tenv ast reads orac)
-  (declare (xargs :stobjs orac :verify-guards nil))
+(define unit-run ((tenv static_env_global-p) (ast ast-p) (reads true-listp) orac)
   (b* ((env (make-env :local (empty-local-env) :global (make-global-env :static tenv)))
        ((mv (evo env) orac) (eval_globals env ast))
        ((evo main) (find_main tenv))

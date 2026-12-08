@@ -147,8 +147,8 @@ value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
   signatures, oracle handling, primitive dispatch and return conventions are
   preserved. Loading `interp` additionally defines the erasure function and
   saves the annotated template. The generated concurrent recursion is admitted
-  in logic mode. Guard verification and a general theorem relating graph
-  evaluation to sequential evaluation are outstanding.
+  with verified guards. A general theorem relating graph evaluation to
+  sequential evaluation remains outstanding.
 
 Certify `concurrent-interp-tests` for executable examples on both assignment
 paths, repeated calls, conditional outputs, and external memory values.
