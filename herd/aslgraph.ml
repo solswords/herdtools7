@@ -10,12 +10,13 @@ type args = {
   mutable inputs : string list;
   mutable output : string option;
   mutable stdout : bool;
+  mutable raw_records : bool;
   mutable version : [ `ASLv0 | `ASLv1 ];
   mutable mode : graph_mode;
 }
 
 let default_args () =
-  { inputs = []; output = None; stdout = false; version = `ASLv1; mode = Raw }
+  { inputs = []; output = None; stdout = false; raw_records = false; version = `ASLv1; mode = Raw }
 
 let parse_args () =
   let args = default_args () in
@@ -29,6 +30,8 @@ let parse_args () =
         ("-1", Arg.Unit (fun () -> args.version <- `ASLv1), " Parse input as ASLv1 (default).");
         ("-o", Arg.String (fun s -> args.output <- Some s), "FILE Write dot output to FILE.");
         ("--stdout", Arg.Unit (fun () -> args.stdout <- true), " Write dot output to stdout.");
+        ("--raw-records", Arg.Unit (fun () -> args.raw_records <- true),
+         " Print raw events and relations as tab-separated records on stdout.");
         ( "--mode",
           Arg.Symbol
             ( [ "raw"; "projected" ],
@@ -52,6 +55,8 @@ let parse_args () =
   Arg.parse speclist set_input usage;
   let inputs = List.rev args.inputs in
   if List.is_empty inputs then raise (Arg.Bad "No input file supplied.")
+  else if args.raw_records && (args.mode <> Raw || Option.is_some args.output) then
+    raise (Arg.Bad "--raw-records requires raw mode and writes to stdout.")
   else if args.stdout && Option.is_some args.output then
     raise (Arg.Bad "Options --stdout and -o cannot be used together.")
   else
@@ -1145,6 +1150,32 @@ let raw_output (cs, es) =
     rfm = None;
   }
 
+(* Read the semantic relations directly. DOT materializes a display order
+   from instruction indices and can elide edges during rendering. *)
+let write_raw_records index (cs, es) =
+  let module E = GraphSem.E in
+  printf "candidate\t%d\n" index;
+  let constraints = String.trim (GraphSem.M.VC.pp_cnstrnts cs) in
+  if constraints <> "" then printf "constraints\t%S\n" constraints;
+  E.EventSet.iter
+    (fun event ->
+      let action = event.E.action in
+      if GraphSem.Act.is_mem action then
+        printf "memory\t%d\t%d\t%s\n" event.E.eiid
+          (MachSize.nbits (GraphSem.Act.get_mem_size action)) (E.pp_action event)
+      else printf "node\t%d\t%s\n" event.E.eiid (E.pp_action event))
+    es.E.events;
+  let edges label relation =
+    E.EventRel.iter
+      (fun (src, dst) -> printf "edge\t%d\t%s\t%d\n" src.E.eiid label dst.E.eiid)
+      relation
+  in
+  edges "po" (E.EventTransRel.to_implicitely_transitive_rel es.E.partial_po);
+  edges "data" es.E.intra_causality_data;
+  edges "ctrl" es.E.intra_causality_control;
+  edges "order" es.E.intra_causality_order;
+  printf "end\n"
+
 let main () =
   let args = parse_args () in
   let input = List.hd args.inputs in
@@ -1194,6 +1225,7 @@ let main () =
     GraphSem.M.get_output_t (GraphInterpreter.run_typed static_env main_name ast) []
     |> List.rev
   in
+  if args.raw_records then List.iteri write_raw_records outputs else
   let outputs =
     match args.mode with
     | Raw -> List.map raw_output outputs
