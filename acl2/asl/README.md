@@ -103,8 +103,8 @@ represent sets. A node has the form `(id direction scope identifier value)`.
 For a raw memory access, scope is `:memory`, the identifier is a concrete byte
 address, and the ASL bitvector value retains the access width. An edge has the
 form `(source label target)`. Ordered composition connects each left output to
-every right node and exposes the right outputs. Sequencing an event-free
-statement preserves the preceding program-order boundary. Parallel composition takes the union of the outputs.
+every right node and exposes the right outputs. An event-free right operand therefore
+leaves the ordered graph with no outputs. Parallel composition takes the union of the outputs.
 
 Local scopes have the form `(function-name call-id)`. Direct evaluation outside
 a subprogram uses `:entry`. Calls and events share a monotonically increasing
@@ -116,7 +116,8 @@ on one thread.
 The implemented rules cover identifier reads, scalar declarations and
 assignments (including the prepared scalar target in the development ASL
 revision), independent ordinary binary operands, conditional expressions,
-short-circuit operators, conditional statements, and statement sequencing.
+short-circuit operators, conditional statements, statement sequencing, and
+`for`, `while`, and `repeat` loops.
 The concurrent interpreter recognizes the pseudo-architecture names
 `read_memory` and `write_memory` after subprogram lookup and arity checking,
 including declarations with ASL fallback bodies. These names are reserved in
@@ -130,8 +131,8 @@ value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
 
 - Graph generation is partial. The evaluator can return a normal ASL result
   for a construct whose graph annotations are incomplete. In particular,
-  primitive return slots, compound l-values, collection fields, loop bookkeeping,
-  patterns, type checks, and exception handling still need rule-by-rule work.
+  primitive return slots, compound l-values, collection fields,
+  patterns, and type checks still need rule-by-rule work.
   Direct calls retain the sequential singleton-array value for tuple returns.
   The graph context also records the scoped return slots.
   Fragments collected before an interpreter error are diagnostic.
@@ -210,6 +211,73 @@ edge to the formal in `argument-conditional-fragment`; the ACL2 conditional
 uses control ordering and the selected literal has no outputs. The other five
 report missing branch or synthetic exception events.
 
+### Conditional and loop graphs
+
+`ECond` control-orders the guard before the selected expression. The three
+short-circuit boolean operators use the same rule, with a literal arm for a
+skipped operand. If the selected expression throws, the premise propagates
+its throwing configuration. `SCond` explicitly composes the guard with the
+selected block for continuing, returning, and throwing outcomes.
+
+For a normally completing `for`, start, end, and limit graphs compose in
+parallel and supply data edges to the index declaration and loop graph.
+Each test reads the index, including the terminating test. A successful test
+control-orders the iteration. The step reads the old index and writes the new
+one with a data edge, after the body and before the next test.
+
+For `while` and `repeat`, limit evaluation supplies data edges to the loop.
+A continuing test control-orders its body, and the body precedes the next
+test in program order. The exit test supplies the final outputs. The initial
+`repeat` body runs before any test. A returning or throwing premise propagates
+its own graph where a helper rule short-circuits. The enclosing statement
+still performs any composition explicit in its returning or throwing rule.
+[Dynamic rules](../../asllib/doc/asl.spec) · [Rule macros](../../asllib/doc/ASLFormal.tex)
+
+The certified regression book checks the ASL edges and outputs directly.
+Herd adds branch events and may represent a ternary choice with data edges.
+It can also retain earlier events on an abrupt loop exit. Full graph comparison
+exposes these differences. In `procedure-bare-return`, Herd preserves order
+across a trailing event-free return. ASL ordered composition takes the right
+operand's outputs even when empty. [Graph composition](../../asllib/doc/Semantics.tex)
+
+In the 91-fixture full run, 39 graphs and four dynamic-error codes matched,
+41 comparisons differed, and seven stopped before comparison. For normally
+completing ascending and descending range fixtures, the event inventories
+now agree on the index accesses; Herd also emits a branch event at each test.
+
+### Exception graphs
+
+A successful `throw e` writes the value of `e` to a fresh synthetic location.
+The write event's ID names the location, and the expression's output events
+supply its data edges. The context carries this location alongside the
+throwing result's type and value. If evaluating `e` itself throws, only the
+inner throw allocates a location.
+
+A named handler reads that location, writes the value to its local binding,
+and then evaluates the block. The read supplies the binding write's data
+edge. The throw precedes binding, and binding precedes the block in program
+order. This counts the read in `catch_named` once: the graph returned by
+`declare_local_identifier_m` already contains its input read. Counting that
+read again as a separate ordered operand would introduce a self-edge.
+Unnamed and fallback handlers simply order the incoming graph before their
+block. A handler that explicitly throws its bound value creates a fresh
+location. An unmatched try propagates the original location and graph.
+
+A throwing subprogram returns its throwing environment. Call unwinding
+restores the caller's locals and preserves the callee's global updates.
+Short-circuiting expression and subprogram premises propagate the throwing
+graph directly; successful-formal and ordinary operand composition applies
+on normal completion. [ASL dynamic rules](../../asllib/doc/asl.spec) ·
+[Short-circuit rule macros](../../asllib/doc/ASLFormal.tex)
+
+Of the 19 exception-focused fixtures, 15 full graphs and two dynamic-error
+codes match Herd. Two unwinding graphs differ. Herd retains argument-binding
+and branch events in the recursive case. In the unmatched-handler case it
+also emits another copy of the throwing expression's effects and a second
+synthetic write; ASL `catch_none` forwards the original graph and location.
+The full 110-fixture run has 59 matching graphs, six matching error codes,
+43 graph differences, and two harness errors.
+
 ### Proposed sequence to completion
 
 The target is a concrete **raw ASL execution**. Use the ASL dynamic rule as
@@ -233,15 +301,9 @@ milestones. [ASL rules](../../asllib/doc/asl.spec) · [Herd ASL backend](../../h
    explicitly before changing either generated interface. Use repeated and
    recursive calls to check scope restoration, and `tuple-call-results` to
    check that consuming one component introduces only its dependencies.
-3. **Complete exceptional and conditional control flow.** Implement the
-   synthetic throw write, named-handler read, rethrow, and graph propagation
-   across unwinding. Use caught and uncaught fixtures to check effects before
-   the throw and absence of effects on skipped paths. Check conditional
-   expressions, statements, and short-circuit operators on both outcomes.
-   Specify how Herd's branch events and ternary optimization relate to ASL
-   control edges. Then implement loop-index accesses, test effects, iteration
-   order, early exits, and limits. Zero-trip and one-trip tests distinguish
-   guard evaluation from body execution.
+3. **Exceptional and conditional control flow (implemented for the ASLv1 rules above).**
+   The exception, conditional, and loop fixtures check handler selection,
+   return and throw propagation, graph dependencies, and iteration boundaries.
 4. **Complete storage, structured values, and remaining expression rules.**
    Extend the harness to represent globals, booleans, records, and arrays as
    each becomes necessary. Evaluate global initializers with the concurrent

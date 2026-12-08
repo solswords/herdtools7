@@ -25,7 +25,10 @@ python3 -B -m unittest test_compare
 
 The runner uses Python's standard library. Override the binaries with
 `--acl2`, `--aslref`, and `--aslgraph`. Each case runs in a fresh ACL2
-process. Temporary AST files are removed after the run by default. Add `--keep-output`
+process. By default the runner processes up to four fixtures concurrently, capped
+by the detected CPU count. Use `-j 1` for serial execution or `--jobs N` to
+set the concurrency limit. Results print in input order (filename order for
+the default suite). Temporary AST files are removed after the run by default. Add `--keep-output`
 to retain the typed AST, ACL2 input and log, Herd raw records, and each tool's
 stderr. The runner prints the new output directory under the working directory.
 Each case has its own numbered subdirectory, including cases that fail. Add a `.asl` file to
@@ -72,8 +75,8 @@ visible and fail the comparison.
 The runner first compares completion kinds. For an ASL dynamic error it
 compares the specification error code (for example `DE_DAF` or `DE_LE`).
 For an uncaught throw it compares the ASL exception type and the field names,
-types and values of its payload. Flat records of integers, booleans and
-bitvectors are supported, including bitvector widths. Unclassified errors,
+types and values of its payload. Payloads can contain nested records and arrays of integers, booleans and
+bitvectors. The comparison preserves bitvector widths. Unclassified errors,
 unsupported payloads, and tool failures report `ERROR`. Different completion
 kinds, codes, or supported payloads report `DIFF`.
 
@@ -111,8 +114,11 @@ also throw during evaluation of guards, arguments, or tuple components.
 | `payload-evaluation-throws`, `empty-uncaught` | If construction of a payload throws, the inner exception escapes construction. A zero-field exception still has a type and a synthetic write. |
 | `body-error-bypasses-handler`, `handler-error-bypasses-outer` | A dynamic assertion error bypasses an enclosing catch, including its fallback. The runner checks the error code only. |
 
-Named exception accesses use the same field names, types, and widths as the
-terminal payload comparison. The original `catch-rethrow` fixture also
+Synthetic exception events are matched by direction and typed payload, with
+one consistent renaming of storage locations across reads and writes. Two
+throws of the same value therefore remain distinguishable. Named handler
+bindings use the ordinary local-access comparison. Both use the same field
+names, types, and widths as the terminal payload comparison. The original `catch-rethrow` fixture also
 compares global marker accesses. Its raw Herd graph includes an initializer
 write because Herd records global initialization. A certified ACL2 regression
 checks that an unmatched catcher propagates the incoming exception and graph,
@@ -181,6 +187,25 @@ arms read different locations containing the same value. It checks the exact
 guard-to-read control edge and the selected read as the sole fragment output.
 This assertion runs independently of the differential comparison with Herd's
 branch events. [ACL2 regression book](../concurrent-interp-tests.lisp)
+
+## Storage and structured operations
+
+Run this group with `python3 run.py cases/storage-*.asl`. The fixtures use
+readbacks, untouched siblings, or saved copies to expose partial writes. The
+index helper leaves a call frame in the graph each time it runs.
+
+| Fixtures (under `cases/`) | What they exercise |
+| --- | --- |
+| `storage-global-*` | Chained initializers, a global read inside an initializer call, and an array argument retained across a callee write to the source global. |
+| `storage-array-*` | Empty, singleton, and runtime lengths, first and last indices, negative and one-past-end reads and writes, copy independence, separate index and payload dependencies, nested arrays, arrays of records, and preservation of the old value when the RHS throws. |
+| `storage-record-*`, `storage-collection-*`, `storage-accessor-bitfield` | Equal-valued constructor inputs in reversed field order, record copies, reversed multi-field readback with unequal widths, preserved siblings, slices nested inside fields, and a bitfield update through a getter and setter. Collection field locations are compared individually. |
+| `storage-slice-*` | Computed ranges and widths, signed integer slicing, disjoint and repeated bit positions, overlapping writes, out-of-range slices, and zero-width reads starting inside and just past the word. |
+| `storage-destructure-prepared-index`, `storage-discard-evaluates-rhs` | An earlier tuple destination changes the variable used by a later index. A discarded assignment has an observable RHS call. |
+| `storage-pattern-range-endpoints`, `storage-*-type*` | Inclusive and reversed ranges, dynamic integer bounds, and a failed tuple type check in a discarded component. |
+
+For the four invalid array accesses, the out-of-range bit read, and the
+zero-width read starting just past the word, standalone ASLRef reports
+`DE_BI`. Use that result when interpreting differences with Herd.
 
 ## Additional language coverage
 

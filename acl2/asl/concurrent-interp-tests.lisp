@@ -189,3 +189,349 @@
 
 (assert-event (run-graph-test-selected-arm t))
 (assert-event (run-graph-test-selected-arm nil))
+
+;; Check the ASL relations directly. Herd inserts branch events before
+;; comparing the resulting execution under its own backend conventions.
+(local
+ (define graph-test-for-order (orac)
+   (b* ((pos *dummy-position*)
+        (env (declare_local_identifier (graph-test-env :dev) "lo" (v_int 0)))
+        (env (declare_local_identifier env "hi" (v_int 0)))
+        (env (declare_local_identifier env "budget" (v_int 1)))
+        (body (stmt (s_assign (lexpr (le_var "a") pos)
+                              (expr (e_literal (l_int 9)) pos)) pos))
+        (loop-stmt (stmt (s_for "i" (expr (e_var "lo") pos) :down
+                                (expr (e_var "hi") pos) body (expr (e_var "budget") pos)) pos))
+        (context (initial-graph-context nil))
+        ((mv res orac context) (eval_stmt-graph env loop-stmt :clk 5))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case res :ev_normal)
+              (equal g.nodes
+                     (list (list 0 :read :entry "lo" (v_int 0))
+                           (list 1 :read :entry "hi" (v_int 0))
+                           (list 2 :read :entry "budget" (v_int 1))
+                           (list 3 :write :entry "i" (v_int 0))
+                           (list 4 :read :entry "i" (v_int 0))
+                           (list 5 :write :global "a" (v_int 9))
+                           (list 6 :read :entry "i" (v_int 0))
+                           (list 7 :write :entry "i" (v_int -1))
+                           (list 8 :read :entry "i" (v_int -1))))
+              (acl2::set-equiv
+               g.edges
+               (append (graph-cross-edges '(0 1 2) :asldata (nthcdr 3 g.nodes))
+                       (graph-cross-edges '(3) :aslpo (nthcdr 4 g.nodes))
+                       (graph-cross-edges '(4) :aslctrl (nthcdr 5 g.nodes))
+                       '((5 :aslpo 6) (5 :aslpo 7) (6 :asldata 7) (7 :aslpo 8))))
+              (equal g.outputs '(8)))
+         orac))))
+
+(local
+ (define graph-test-loop-order ((whilep booleanp) orac)
+   (b* ((pos *dummy-position*)
+        (env (declare_local_identifier (graph-test-env :dev) "guard" (v_bool t)))
+        (env (declare_local_identifier env "budget" (v_int 1)))
+        (guard (expr (e_var "guard") pos))
+        (budget (expr (e_var "budget") pos))
+        (body (stmt (s_assign (lexpr (le_var "guard") pos)
+                              (expr (e_literal (l_bool (not whilep))) pos)) pos))
+        (loop-stmt (stmt (if whilep (s_while guard budget body)
+                           (s_repeat body guard budget)) pos))
+        (context (initial-graph-context nil))
+        ((mv res orac context) (eval_stmt-graph env loop-stmt :clk 5))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case res :ev_normal)
+              (equal g.nodes
+                     (cons (list 0 :read :entry "budget" (v_int 1))
+                           (if whilep
+                               (list (list 1 :read :entry "guard" (v_bool t))
+                                     (list 2 :write :entry "guard" (v_bool nil))
+                                     (list 3 :read :entry "guard" (v_bool nil)))
+                             (list (list 1 :write :entry "guard" (v_bool t))
+                                   (list 2 :read :entry "guard" (v_bool t))))))
+              (acl2::set-equiv g.edges
+                               (append (graph-cross-edges '(0) :asldata (cdr g.nodes))
+                                       (if whilep '((1 :aslctrl 2) (2 :aslpo 3))
+                                         '((1 :aslpo 2)))))
+              (equal g.outputs (if whilep '(3) '(2))))
+         orac))))
+
+(local
+ (define run-graph-test-loops ()
+   (with-local-stobj orac
+     (mv-let (ok orac)
+       (b* (((mv for-ok orac) (graph-test-for-order orac))
+            ((mv while-ok orac) (graph-test-loop-order t orac))
+            ((mv repeat-ok orac) (graph-test-loop-order nil orac)))
+         (mv (and for-ok while-ok repeat-ok) orac))
+       ok))))
+
+(assert-event (run-graph-test-loops))
+
+;; SCond has an explicit returning conclusion. EvalLoop propagates a body
+;; return directly, whereas SRepeat explicitly orders the limit before it.
+(local
+ (define graph-test-control-return ((kind symbolp) orac)
+   (b* ((pos *dummy-position*)
+        (env (declare_local_identifier (graph-test-env :dev) "go" (v_bool t)))
+        (env (declare_local_identifier env "budget" (v_int 1)))
+        (guard (expr (e_var "go") pos))
+        (budget (expr (e_var "budget") pos))
+        (body (stmt (s_return (expr (e_var "a") pos)) pos))
+        (statement (stmt (case kind
+                           (:if (s_cond guard body (stmt (s_pass) pos)))
+                           (:while (s_while guard budget body))
+                           (otherwise (s_repeat body guard budget))) pos))
+        (context (initial-graph-context nil))
+        ((mv res orac context) (eval_stmt-graph env statement :clk 5))
+        ((execution-fragment g) (graph-context->fragment context))
+        (read-id (if (eq kind :while) 2 1))
+        (write-id (+ 1 read-id)))
+     (mv (and (eval_result-case res :ev_normal)
+              (control_flow_state-case (ev_normal->res res) :returning)
+              (equal g.nodes
+                     (list (if (eq kind :if) (list 0 :read :entry "go" (v_bool t))
+                             (list 0 :read :entry "budget" (v_int 1)))
+                           (list read-id :read :global "a" (v_int 7))
+                           (list write-id :write :entry "return-0" (v_int 7))))
+              (acl2::set-equiv g.edges
+                               (list (list read-id :asldata write-id)
+                                     (list 0 (if (eq kind :if) :aslctrl :asldata) read-id)
+                                     (list 0 (if (eq kind :if) :aslctrl :asldata) write-id)))
+              (equal g.outputs (list write-id)))
+         orac))))
+
+(local
+ (define run-graph-test-control-return ((kind symbolp))
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-control-return kind orac) ok))))
+
+(assert-event (run-graph-test-control-return :if))
+(assert-event (run-graph-test-control-return :while))
+(assert-event (run-graph-test-control-return :repeat))
+
+;; Each boolean connective expands to ECond. A skipped operand is a
+;; literal arm with no outputs. A selected operand supplies the only output.
+(local
+ (define graph-test-boolean-choice ((op binop-p) (lhs booleanp) orac)
+   (b* ((pos *dummy-position*)
+        (env (declare_local_identifier (graph-test-env :dev) "lhs" (v_bool lhs)))
+        (env (declare_local_identifier env "rhs" (v_bool nil)))
+        (expression (expr (e_binop op (expr (e_var "lhs") pos) (expr (e_var "rhs") pos)) pos))
+        (context (initial-graph-context nil))
+        ((mv res orac context) (eval_expr-graph env expression :clk 5))
+        ((execution-fragment g) (graph-context->fragment context))
+        (taken (if (eq op :bor) (not lhs) lhs)))
+     (mv (and (eval_result-case res :ev_normal)
+              (equal (expr_result->val (ev_normal->res res))
+                     (v_bool (and (not taken) (not (eq op :band)))))
+              (equal g.nodes (cons (list 0 :read :entry "lhs" (v_bool lhs))
+                                   (and taken (list (list 1 :read :entry "rhs" (v_bool nil))))))
+              (equal g.edges (and taken '((0 :aslctrl 1))))
+              (equal g.outputs (and taken '(1))))
+         orac))))
+
+(local
+ (define run-graph-test-boolean-choice ((op binop-p))
+   (with-local-stobj orac
+     (mv-let (ok orac)
+       (b* (((mv yes orac) (graph-test-boolean-choice op t orac))
+            ((mv no orac) (graph-test-boolean-choice op nil orac)))
+         (mv (and yes no) orac))
+       ok))))
+
+(assert-event (run-graph-test-boolean-choice :band))
+(assert-event (run-graph-test-boolean-choice :bor))
+(assert-event (run-graph-test-boolean-choice :impl))
+
+;; Two body executions with a final false test. In EvalLoop the first
+;; guard controls its own body; the body orders the entire recursive tail.
+(local
+ (define graph-test-two-iterations (orac)
+   (b* ((pos *dummy-position*)
+        (env (declare_local_identifier (graph-test-env :dev) "n" (v_int 2)))
+        (n (expr (e_var "n") pos))
+        (test (expr (e_binop :gt n (expr (e_literal (l_int 0)) pos)) pos))
+        (dec (expr (e_binop :sub n (expr (e_literal (l_int 1)) pos)) pos))
+        (body (stmt (s_assign (lexpr (le_var "n") pos) dec) pos))
+        (context (initial-graph-context nil))
+        ((mv res orac context) (eval_stmt-graph env (stmt (s_while test nil body) pos) :clk 5))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case res :ev_normal)
+              (equal g.nodes
+                     (list (list 0 :read :entry "n" (v_int 2))
+                           (list 1 :read :entry "n" (v_int 2))
+                           (list 2 :write :entry "n" (v_int 1))
+                           (list 3 :read :entry "n" (v_int 1))
+                           (list 4 :read :entry "n" (v_int 1))
+                           (list 5 :write :entry "n" (v_int 0))
+                           (list 6 :read :entry "n" (v_int 0))))
+              (acl2::set-equiv g.edges
+                               '((0 :aslctrl 1) (0 :aslctrl 2) (1 :asldata 2)
+                                 (2 :aslpo 3) (2 :aslpo 4) (2 :aslpo 5) (2 :aslpo 6)
+                                 (3 :aslctrl 4) (3 :aslctrl 5) (4 :asldata 5) (5 :aslpo 6)))
+              (equal g.outputs '(6)))
+         orac))))
+
+(local
+ (define run-graph-test-two-iterations ()
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-two-iterations orac) ok))))
+
+(assert-event (run-graph-test-two-iterations))
+
+;; The final index test is observable even on an empty range. If the first
+;; body returns instead, EvalForLoop propagates its configuration directly.
+(local
+ (define graph-test-for-exit ((empty booleanp) orac)
+   (b* ((pos *dummy-position*)
+        (start (expr (e_literal (l_int 1)) pos))
+        (end (expr (e_literal (l_int (if empty 0 1))) pos))
+        (body (stmt (s_return (expr (e_var "i") pos)) pos))
+        (loop-stmt (stmt (s_for "i" start :up end body nil) pos))
+        (context (initial-graph-context nil))
+        ((mv res orac context) (eval_stmt-graph (graph-test-env :dev) loop-stmt :clk 5))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case res :ev_normal)
+              (equal (control_flow_state-case (ev_normal->res res) :continuing) empty)
+              (equal g.nodes (if empty
+                                 (list (list 0 :write :entry "i" (v_int 1))
+                                       (list 1 :read :entry "i" (v_int 1)))
+                               (list (list 2 :read :entry "i" (v_int 1))
+                                     (list 3 :write :entry "return-0" (v_int 1)))))
+              (equal g.edges (if empty '((0 :aslpo 1)) '((2 :asldata 3))))
+              (equal g.outputs (if empty '(1) '(3))))
+         orac))))
+
+(local
+ (define run-graph-test-for-exit ((empty booleanp))
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-for-exit empty orac) ok))))
+
+(assert-event (run-graph-test-for-exit t))
+(assert-event (run-graph-test-for-exit nil))
+
+(assert-event
+ (b* ((left (make-execution-fragment :nodes (list (graph-node 0 :read :entry "x" (v_int 1)))
+                                     :outputs '(0)))
+      ((execution-fragment g) (compose-fragments left :aslpo (make-execution-fragment))))
+   (and (equal g.nodes (execution-fragment->nodes left)) (not g.edges) (not g.outputs))))
+
+;; Check handler dispatch and cleanup even while full-graph comparison can
+;; stop at a missing synthetic event. An unmatched catcher propagates the
+;; incoming exception and graph; a named handler may update surrounding
+;; storage, but its exception binding ends when the handler falls through.
+(local
+ (define graph-test-exception-dispatch (orac)
+   (b* ((pos *dummy-position*)
+        (env (graph-test-env :dev))
+        (thrown (throwdata (v_record nil) "Signal"))
+        (skip (catcher nil "Other" (stmt (s_unreachable) pos)))
+        (update (stmt (s_assign (lexpr (le_var "a") pos) (expr (e_literal (l_int 9)) pos)) pos))
+        (handler (catcher "caught" "Signal" update))
+        (context (graph-access :read :global "a" (v_int 7) (initial-graph-context nil)))
+        ((mv missed orac after-miss)
+         (eval_catchers-graph env (list skip) nil thrown nil :clk 5))
+        ((mv handled orac &)
+         (eval_catchers-graph env (list skip handler) nil thrown nil :clk 5))
+        ((unless (and (eval_result-case handled :ev_normal)
+                      (control_flow_state-case (ev_normal->res handled) :continuing)))
+         (mv nil orac))
+        (after (continuing->env (ev_normal->res handled)))
+        (global (env-find "a" after)))
+     (mv (and (eval_result-case missed :ev_throwing)
+              (equal (ev_throwing->throwdata missed) thrown)
+              (equal (ev_throwing->env missed) env)
+              (equal (graph-context->fragment after-miss) (graph-context->fragment context))
+              (env_result-case (env-find "caught" after) :lk_notfound)
+              (env_result-case global :lk_global)
+              (equal (lk_global->val global) (v_int 9)))
+         orac))))
+
+(local
+ (define run-graph-test-exception-dispatch ()
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-exception-dispatch orac) ok))))
+
+(assert-event (run-graph-test-exception-dispatch))
+
+;; An explicit rethrow reads the bound local and allocates a fresh location
+;; even when the two exceptions have identical types and empty payloads.
+(local
+ (define graph-test-exception-locations (orac)
+   (b* ((pos *dummy-position*)
+        (payload (v_record nil))
+        (env (declare_local_identifier (graph-test-env :dev) "source" payload))
+        (raise (stmt (s_throw (expr (e_var "source") pos) "Signal") pos))
+        (again (stmt (s_throw (expr (e_var "caught") pos) "Signal") pos))
+        (handler (catcher "caught" "Signal" again))
+        (statement (stmt (s_try raise (list handler) nil) pos))
+        (context (initial-graph-context nil))
+        ((mv res orac context) (eval_stmt-graph env statement :clk 5))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case res :ev_throwing)
+              (equal (ev_throwing->throwdata res) (throwdata payload "Signal"))
+              (env_result-case (env-find "caught" (ev_throwing->env res)) :lk_notfound)
+              (equal (graph-context->exception-slot context) 5)
+              (equal g.nodes
+                     (list (list 0 :read :entry "source" payload)
+                           (list 1 :write :exception 1 payload)
+                           (list 2 :read :exception 1 payload)
+                           (list 3 :write :entry "caught" payload)
+                           (list 4 :read :entry "caught" payload)
+                           (list 5 :write :exception 5 payload)))
+              (acl2::set-equiv g.edges '((0 :asldata 1) (1 :aslpo 2) (1 :aslpo 3)
+                                         (2 :asldata 3) (3 :aslpo 4) (3 :aslpo 5)
+                                         (4 :asldata 5)))
+              (equal g.outputs '(5)))
+         orac))))
+
+(local
+ (define run-graph-test-exception-locations ()
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-exception-locations orac) ok))))
+
+(assert-event (run-graph-test-exception-locations))
+
+;; The throwing configuration of a call propagates through its containing
+;; binary expression. The callee's throw keeps its read and fresh write.
+;; The normal-result composition rules for actuals, formals and operands
+;; do not contribute their edges or outputs on this path.
+(local
+ (define graph-test-throwing-operand (orac)
+   (b* ((pos *dummy-position*)
+        (payload (v_record nil))
+        (raise (stmt (s_throw (expr (e_var "x") pos) "Signal") pos))
+        (fn (make-func :name "fail" :subprogram_type :st_function
+                       :args (list (typed_identifier "x" (ty (t_named "Signal") pos)))
+                       :body (sb_asl raise)))
+        (static (make-static_env_global :asl1_revision :dev
+                                        :subprograms (list (cons "fail" (make-func-ses :fn fn)))))
+        (env (make-env :global (make-global-env :static static) :local (empty-local-env)))
+        (env (declare_local_identifier env "left" (v_int 7)))
+        (env (declare_local_identifier env "arg" payload))
+        (call (make-call :name "fail" :args (list (expr (e_var "arg") pos)) :call_type :st_function))
+        (sum (expr (e_binop :add (expr (e_var "left") pos) (expr (e_call call) pos)) pos))
+        (context (initial-graph-context nil))
+        ((mv direct orac &) (eval_subprogram-graph env "fail" nil (list payload) :clk 5))
+        ((mv res orac context) (eval_expr-graph env sum :clk 5))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case direct :ev_throwing)
+              (equal (env-find "x" (ev_throwing->env direct)) (lk_local payload))
+              (eval_result-case res :ev_throwing)
+              (env_result-case (env-find "x" (ev_throwing->env res)) :lk_notfound)
+              (equal (env-find "left" (ev_throwing->env res)) (lk_local (v_int 7)))
+              (equal (ev_throwing->throwdata res) (throwdata payload "Signal"))
+              (equal (graph-context->scope context) :entry)
+              (equal (graph-context->exception-slot context) 5)
+              (equal g.nodes (list (list 4 :read '("fail" 2) "x" payload)
+                                   (list 5 :write :exception 5 payload)))
+              (equal g.edges '((4 :asldata 5)))
+              (equal g.outputs '(5)))
+         orac))))
+
+(local
+ (define run-graph-test-throwing-operand ()
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-throwing-operand orac) ok))))
+
+(assert-event (run-graph-test-throwing-operand))

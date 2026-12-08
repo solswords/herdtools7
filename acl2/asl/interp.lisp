@@ -1358,12 +1358,14 @@ return an error."
   (cond ((atom x) x)
         ((eq (car x) 'quote) x)
         ;; Graph-only b* bindings disappear from the sequential clique.
-        ((and (consp (car x)) (eq (caar x) 'graph-bind))
+        ((and (consp (car x))
+              (or (eq (caar x) 'graph-bind) (equal (caar x) '(graph-order))))
          (erase-graph-annotations (cdr x)))
         ((member-eq (car x) '(with-assignment-graph with-declaration-writes
                               with-tuple-return with-call-result with-formal-graphs
+                              with-exception-handler with-handler-scope graph-throw-env
                               with-primitive-actuals with-empty-parts
-                              with-graph-access with-graph-composition
+                              with-graph-access with-rule-composition with-graph-composition
                               with-graph-memory with-consumed-return with-scalar-return with-prepared-write))
          (erase-graph-annotations (car (last x))))
         (t (cons (erase-graph-annotations (car x))
@@ -1731,7 +1733,7 @@ be updated since expressions can include function calls."
              (:band (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                       (val-case v1.val
                         :v_bool (if v1.val.val
-                                    (b* (((evoo (expr_result v2)) (with-graph-composition :aslctrl (eval_expr v1.env desc.arg2)))
+                                    (b* (((evoo (expr_result v2)) (with-rule-composition :aslctrl :normal (eval_expr v1.env desc.arg2)))
                                          ((evob val) (eval_binop desc.op v1.val v2.val)))
                                       (evo_normal (expr_result val v2.env)))
                                   (with-graph-composition :aslctrl
@@ -1743,7 +1745,7 @@ be updated since expressions can include function calls."
                        :v_bool (if v1.val.val
                                    (with-graph-composition :aslctrl
                                     (evo_normal (expr_result (v_bool t) v1.env)))
-                                 (b* (((evoo (expr_result v2)) (with-graph-composition :aslctrl (eval_expr v1.env desc.arg2)))
+                                 (b* (((evoo (expr_result v2)) (with-rule-composition :aslctrl :normal (eval_expr v1.env desc.arg2)))
                                       ((evob val) (eval_binop desc.op v1.val v2.val)))
                                    (evo_normal (expr_result val v2.env))))
                        :otherwise (evo_error "DE_BO: First argument of || evaluated to non-boolean"
@@ -1751,7 +1753,7 @@ be updated since expressions can include function calls."
              (:impl (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                       (val-case v1.val
                         :v_bool (if v1.val.val
-                                    (b* (((evoo (expr_result v2)) (with-graph-composition :aslctrl (eval_expr v1.env desc.arg2)))
+                                    (b* (((evoo (expr_result v2)) (with-rule-composition :aslctrl :normal (eval_expr v1.env desc.arg2)))
                                          ((evob val) (eval_binop desc.op v1.val v2.val)))
                                       (evo_normal (expr_result val v2.env)))
                                   (with-graph-composition :aslctrl
@@ -1797,7 +1799,7 @@ be updated since expressions can include function calls."
                 ((evo choice) (val-case test.val
                                 :v_bool (ev_normal (if test.val.val desc.then desc.else))
                                 :otherwise (ev_error "bad test in e_cond" test.val (list pos)))))
-             (evtailcall (with-graph-composition :aslctrl (eval_expr test.env choice))))
+             (evtailcall (with-rule-composition :aslctrl :normal (eval_expr test.env choice))))
            :e_getarray ;; sol
            (b* (((evoo (expr_result arr)) (eval_expr env desc.base))
                 ((evoo (expr_result idx)) (eval_expr arr.env desc.index))
@@ -2241,7 +2243,8 @@ see the local environment in any returned object.</p>
                        :ev_error (evo-return (change-ev_error bodyres :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))
                        :ev_throwing (evo-return (change-ev_throwing bodyres
                                                                     :env
-                                                                    (change-env bodyres.env :local (empty-local-env))
+                                                                    (graph-throw-env bodyres.env
+                                                                      (change-env bodyres.env :local (empty-local-env)))
                                                                     :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))))
            :sb_primitive (with-primitive-actuals
                           (b* (((evo primres) (eval_primitive name vparams vargs)))
@@ -2490,21 +2493,25 @@ global) environment."
                        ;; will do this here so we don't have to wrap them in values
                        ((evob startv) (v_to_int startr.val))
                        ((evob endv)   (v_to_int endr.val))
+                       ((graph-order) :asldata :continuing)
+                       (graph-bind context (graph-access :write :local s.index_name startr.val context))
                        ((evs env2)
-                        (eval_for env s.index_name limit
-                                  startv s.dir endv s.body))
+                        (with-rule-composition :aslpo :continuing
+                          (eval_for env s.index_name limit startv s.dir endv s.body)))
                        (env3 (pop_scope env2)))
                     (evo_normal (continuing env3)))
 
            :s_while (b* (((evoo limit) (eval_limit env s.limit)))
-                      (evtailcall (eval_loop env t limit s.test s.body)))
+                      (evtailcall (with-graph-composition :asldata (eval_loop env t limit s.test s.body))))
            :s_repeat (b* (((evoo limit) (eval_limit env s.limit))
+                          ((graph-order) :asldata)
                           ((evob limit2) (tick_loop_limit limit))
                           ((evs env1) (eval_block env s.body)))
-                       (evtailcall (eval_loop env1 nil limit2 s.test s.body)))
+                       (evtailcall (with-graph-composition :aslpo (eval_loop env1 nil limit2 s.test s.body))))
            :s_throw (b* (((unless s.ty)
                           (evo_error "Throw with untyped exception" s (list pos)))
-                         ((evoo (expr_result ex)) (eval_expr env s.val)))
+                         ((evoo (expr_result ex)) (eval_expr env s.val))
+                         (graph-bind context (graph-exception-access :write ex.val context)))
                       (evo_throwing (throwdata ex.val s.ty) ex.env (list pos)))
            :s_try (b* (((evbind try) (eval_block env s.body))
                        ((when (eval_result-case try
@@ -2543,15 +2550,16 @@ otherwise block from a try statement apply and calls the appropriate block."
             ((unless catcher?)
              (b* (((unless otherwise)
                    (evo_throwing (throwdata-fix throw) env backtrace))
-                  ((evbind blkres) (eval_block env otherwise)))
+                  ((evbind blkres) (with-exception-handler nil throw.val (eval_block env otherwise))))
                (evo-return (rethrow_implicit throw blkres backtrace))))
             ((catcher c) catcher?)
             ((unless c.name)
-             (b* (((evbind blkres) (eval_block env c.stmt)))
+             (b* (((evbind blkres) (with-exception-handler nil throw.val (eval_block env c.stmt))))
                (evo-return (rethrow_implicit throw blkres backtrace))))
             (env2 (declare_local_identifier env c.name throw.val))
             ((evbind-nonrec blkres)
-             (b* (((evs blkenv) (eval_block env2 c.stmt))
+             (b* (((evs blkenv) (with-exception-handler c.name throw.val
+                                  (with-handler-scope c.name (eval_block env2 c.stmt))))
                   (env3 (remove_local_identifier blkenv c.name)))
                (evo_normal (continuing env3)))))
          (evo-return (rethrow_implicit throw blkres backtrace))))
@@ -2645,12 +2653,16 @@ beginning (except for the cases of returns and exceptions/errors)."
                               (stmt-count* body)
                               (+ 1 (for_loop-measure v_start v_end dir)))
        :returns (mv (res stmt_eval_result-p) new-orac)
-       (b* (((when (for_loop-test v_start v_end dir))
+       (b* ((graph-bind context (graph-access :read :local index_name (v_int v_start) context))
+            ((when (for_loop-test v_start v_end dir))
              (evo_normal (continuing env)))
             ((evo limit1) (tick_loop_limit limit))
+            ((graph-order) :aslctrl :continuing)
             ((evs env1) (eval_block env body))
-            ((mv v_step env2) (eval_for_step env1 index_name v_start dir)))
-         (evtailcall (eval_for env2 index_name limit1 v_step dir v_end body))))
+            ((mv v_step env2) (eval_for_step env1 index_name v_start dir))
+            (graph-bind context (graph-for-step index_name v_start v_step context)))
+         (evtailcall (with-rule-composition :aslpo :continuing
+                       (eval_for env2 index_name limit1 v_step dir v_end body)))))
 
      (define eval_loop ((env env-p)
                         (is_while booleanp)
@@ -2673,10 +2685,11 @@ the body and then call the loop again."
             ((when (xor is_while cbool))
              (evo_normal (continuing cres.env)))
             ((evob limit1) (tick_loop_limit limit))
-            ((evs env2) (eval_block cres.env body))
+            ((evs env2) (with-rule-composition :aslctrl :continuing (eval_block cres.env body)))
             ((when (zp clk))
              (evo_error "DE_LE: Loop limit ran out" (stmt-fix body) (list (stmt->pos_start body)))))
-         (evtailcall (eval_loop env2 is_while limit1 e_cond body :clk (1- clk)))))
+         (evtailcall (with-rule-composition :aslpo :continuing
+                       (eval_loop env2 is_while limit1 e_cond body :clk (1- clk))))))
 
      (define eval_block ((env env-p)
                          (x stmt-p)

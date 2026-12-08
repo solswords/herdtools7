@@ -2,6 +2,7 @@
 """Compare concrete ACL2 and raw Herd event graphs for small ASL programs."""
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from collections import Counter
 from dataclasses import dataclass, field
@@ -123,19 +124,64 @@ class Outcome:
 
 
 def herd_exception_fields(text):
-    fields = []
-    for item in text.removesuffix(",").split(",") if text else []:
-        name, value = item.split(":", 1)
-        if re.fullmatch(r"-?\d+", value):
-            typed = ("int", int(value))
-        elif value in ("TRUE", "FALSE"):
-            typed = ("bool", value)
-        elif re.fullmatch(r"'[01]*'", value):
-            typed = ("bits", len(value)-2, int(value[1:-1] or "0", 2))
-        else:
-            raise ValueError(f"unsupported exception field: {item}")
-        fields.append((name, typed))
-    return tuple(sorted(fields))
+    if not text:
+        return ()
+    kind, fields = herd_aggregate("{" + text + "}")
+    if kind != "record":
+        raise ValueError(f"expected named fields: {text}")
+    return fields
+
+
+def field_value(value):
+    if type(value) is int:
+        return ("int", value)
+    if value[0] == "bool":
+        return ("bool", "TRUE" if value[1] else "FALSE")
+    if type(value[0]) is int:
+        return ("bits", *value)
+    return value
+
+
+def herd_aggregate(text):
+    tokens = re.findall(r"'[01]*'|-?\w+|[{},:]|.", text)
+    pos = 0
+
+    def read():
+        nonlocal pos
+        token = tokens[pos]
+        pos += 1
+        if token == "{":
+            named = tokens[pos + 1:pos + 2] == [":"]
+            items = []
+            while tokens[pos] != "}":
+                if named:
+                    name = tokens[pos]
+                    if tokens[pos + 1] != ":":
+                        raise ValueError(f"expected a field in {text}")
+                    pos += 2
+                    items.append((name, field_value(read())))
+                else:
+                    items.append(read())
+                if tokens[pos] == "}":
+                    break
+                if tokens[pos] != ",":
+                    raise ValueError(f"expected a comma in {text}")
+                pos += 1
+            pos += 1
+            return ("record", tuple(sorted(items))) if named else ("tuple", tuple(items))
+        if token.startswith("'"):
+            return (len(token)-2, int(token[1:-1] or "0", 2))
+        if token in ("TRUE", "FALSE"):
+            return ("bool", token == "TRUE")
+        return int(token)
+
+    try:
+        value = read()
+    except IndexError as error:
+        raise ValueError(f"incomplete Herd aggregate: {text}") from error
+    if pos != len(tokens):
+        raise ValueError(f"trailing data in {text}")
+    return value
 
 
 def herd_result(binary, source, output=None):
@@ -161,25 +207,29 @@ def parse_herd_result(lines):
     return Outcome("normal"), records
 
 
-def tuple_value(text):
-    def component(value):
-        if isinstance(value, bool):
-            return ("bool", value)
-        if isinstance(value, dict) and set(value) == {"bits"}:
-            width, bits = value["bits"]
-            if type(width) is int and type(bits) is int and 0 <= bits and bits.bit_length() <= width:
-                return (width, bits)
-            raise ValueError(f"invalid bitvector: {value!r}")
-        if type(value) is int:
-            return value
-        if isinstance(value, list):
-            return ("tuple", tuple(component(item) for item in value))
-        raise ValueError(f"unsupported tuple component: {value!r}")
+def acl_component(value):
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, dict) and set(value) == {"bits"}:
+        width, bits = value["bits"]
+        if type(width) is int and type(bits) is int and 0 <= bits and bits.bit_length() <= width:
+            return (width, bits)
+        raise ValueError(f"invalid bitvector: {value!r}")
+    if isinstance(value, dict) and set(value) == {"fields"}:
+        return ("record", tuple(sorted((name, field_value(acl_component(item)))
+                                       for name, item in value["fields"])))
+    if type(value) is int:
+        return value
+    if isinstance(value, list):
+        return ("tuple", tuple(acl_component(item) for item in value))
+    raise ValueError(f"unsupported tuple component: {value!r}")
 
+
+def tuple_value(text):
     items = json.loads(text)
     if not isinstance(items, list):
         raise ValueError(f"expected a tuple: {text}")
-    return component(items)
+    return acl_component(items)
 
 
 def herd_graph(lines, reads):
@@ -223,19 +273,12 @@ def herd_graph(lines, reads):
     def parse_value(value):
         if value in ("TRUE", "FALSE"):
             return ("bool", value == "TRUE")
-        if value.startswith("{") and ":" in value and value.endswith("}"):
-            return ("record", herd_exception_fields(value[1:-1]))
         if value.startswith("{"):
-            # Herd also prints positional tuple values with braces.
-            items = value.replace("{", "[").replace("}", "]")
-            items = items.replace("TRUE", "true").replace("FALSE", "false")
-            items = re.sub(r"'([01]*)'", lambda m: json.dumps(
-                {"bits": [len(m[1]), int(m[1] or "0", 2)]}), items)
-            return tuple_value(items)
+            return herd_aggregate(value)
         if value in symbols:
             return symbols[value]
-        if re.fullmatch(r"'[01]+'", value):
-            return (len(value) - 2, int(value[1:-1], 2))
+        if re.fullmatch(r"'[01]*'", value):
+            return (len(value) - 2, int(value[1:-1] or "0", 2))
         return int(value)
 
     for fields in records:
@@ -254,7 +297,7 @@ def herd_graph(lines, reads):
             elif thrown := re.fullmatch(r"([RW])0:thrown-(\d+)=\{(.*)\}", action):
                 g.add(int(i), (thrown[1], "@thrown", int(thrown[2]), "exception",
                                herd_exception_fields(thrown[3])))
-            elif shared := re.fullmatch(r"([RW])0:(\w+)=(.+)", action):
+            elif shared := re.fullmatch(r"([RW])0:(\w+(?:\.\w+)?)=(.+)", action):
                 g.add(int(i), (shared[1], "@global", 0, shared[2], parse_value(shared[3])))
             elif action.startswith("Branching("):
                 g.add(int(i), ("branch", "", 0, action, None))
@@ -326,7 +369,9 @@ def acl_record_fields(lines):
         if len(parts) < 4 or parts[0] != "FIELD":
             raise ValueError(f"unsupported ACL2 record field: {line}")
         _, name, kind, *values = parts
-        if kind == "bool" and values in (["TRUE"], ["FALSE"]):
+        if kind == "aggregate" and len(values) == 1:
+            typed = acl_component(json.loads(values[0]))
+        elif kind == "bool" and values in (["TRUE"], ["FALSE"]):
             typed = (kind, values[0])
         elif (kind == "bits" and len(values) == 2) or (kind == "int" and len(values) == 1):
             typed = (kind, *map(int, values))
@@ -351,8 +396,13 @@ def acl_graph(lines):
             if value not in ("TRUE", "FALSE"):
                 raise ValueError(f"invalid boolean: {value}")
             g.add(int(i), (d, fn, int(scope), name, ("bool", value == "TRUE")))
-        elif fields[0] == "ASL-RECORD":
-            _, i, d, fn, scope, name = fields
+        elif fields[0] in ("ASL-RECORD", "ASL-EXCEPTION"):
+            synthetic = fields[0] == "ASL-EXCEPTION"
+            if synthetic:
+                _, i, d, scope = fields
+                fn, name = "@thrown", "exception"
+            else:
+                _, i, d, fn, scope, name = fields
             items = []
             for item in lines:
                 if item == "END-RECORD":
@@ -360,7 +410,8 @@ def acl_graph(lines):
                 items.append(item)
             else:
                 raise ValueError("unterminated ACL2 record")
-            g.add(int(i), (d, fn, int(scope), name, ("record", acl_record_fields(items))))
+            payload = acl_record_fields(items)
+            g.add(int(i), (d, fn, int(scope), name, payload if synthetic else ("record", payload)))
         elif fields[0] == "ASL-TUPLE":
             _, i, d, fn, scope, name, value = fields
             g.add(int(i), (d, fn, int(scope), name, tuple_value(value)))
@@ -390,6 +441,28 @@ def compare_results(acl, herd, reads, body):
     return compare(a.body(), h.body()) if body and a_result.kind == "normal" else compare(a, h)
 
 
+def run_case(index, source, args, root):
+    try:
+        if args.keep_output:
+            directory = root / f"{index:03d}-{source.stem}"
+            directory.mkdir()
+            workdir = nullcontext(directory)
+        else:
+            workdir = tempfile.TemporaryDirectory()
+        with workdir as tmp:
+            reads = memory_reads(source)
+            a = acl_result(args, source.resolve(), Path(tmp), reads)
+            h = herd_result(args.aslgraph, source.resolve(),
+                           Path(tmp) / "herd.tsv" if args.keep_output else None)
+        diff = compare_results(a, h, reads, args.body)
+        status = "DIFF" if diff else "PASS"
+        if not diff and a[0].kind == "error":
+            diff = f"matching {a[0].kind} {a[0].detail} (outcome only)"
+    except (ValueError, OSError, KeyError, subprocess.TimeoutExpired) as error:
+        status, diff = "ERROR", str(error)
+    return status, f"{status} {source.name}" + (f"  {diff}" if diff else "")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("files", nargs="*", type=Path)
@@ -399,33 +472,27 @@ def main():
     p.add_argument("--acl2", default=os.getenv("ACL2", str(ROOT.parent / "acl2/saved_acl2")))
     p.add_argument("--aslref", default=str(ROOT / "_build/default/asllib/aslref.exe"))
     p.add_argument("--aslgraph", default=str(ROOT / "_build/default/herd/aslgraph.exe"))
+    p.add_argument("-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1),
+                   help="maximum number of fixtures to run concurrently (default: %(default)s)")
     args = p.parse_args()
+    if args.jobs < 1:
+        p.error("--jobs must be at least 1")
     failures = 0
     sources = args.files or sorted((HERE / "cases").glob("*.asl"))
+    root = None
     if args.keep_output:
         root = Path(tempfile.mkdtemp(prefix="asl-test-output-", dir=Path.cwd()))
         print(f"Output directory: {root}", flush=True)
-    for index, source in enumerate(sources, 1):
-        try:
-            if args.keep_output:
-                directory = root / f"{index:03d}-{source.stem}"
-                directory.mkdir()
-                workdir = nullcontext(directory)
-            else:
-                workdir = tempfile.TemporaryDirectory()
-            with workdir as tmp:
-                reads = memory_reads(source)
-                a = acl_result(args, source.resolve(), Path(tmp), reads)
-                h = herd_result(args.aslgraph, source.resolve(),
-                               Path(tmp) / "herd.tsv" if args.keep_output else None)
-            diff = compare_results(a, h, reads, args.body)
-            status = "DIFF" if diff else "PASS"
-            if not diff and a[0].kind == "error":
-                diff = f"matching {a[0].kind} {a[0].detail} (outcome only)"
-        except (ValueError, OSError, KeyError, subprocess.TimeoutExpired) as error:
-            status, diff = "ERROR", str(error)
-        print(f"{status} {source.name}" + (f"  {diff}" if diff else ""), flush=True)
-        failures += status != "PASS"
+    pool = ThreadPoolExecutor(max_workers=args.jobs)
+    try:
+        pending = [pool.submit(run_case, index, source, args, root)
+                   for index, source in enumerate(sources, 1)]
+        for future in pending:
+            status, line = future.result()
+            print(line, flush=True)
+            failures += status != "PASS"
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
     return int(bool(failures))
 
 

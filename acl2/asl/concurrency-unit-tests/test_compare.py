@@ -5,6 +5,24 @@ from run import Graph, Outcome, compare, compare_results, herd_exception_fields,
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_nested_storage_values(self):
+        normal = Outcome("normal")
+        acl = (normal, ['ASL-TUPLE 1 R main 0 a [{"fields":[["x",[true,{"bits":[2,1]}]]]}]'])
+        def check(value):
+            return compare_results(acl, (normal, ["node\t0\tR0:main.0.a=" + value]), [], False)
+        self.assertIsNone(check("{{x:{TRUE,'01'},}}"))
+        self.assertIsNotNone(check("{{x:{TRUE,'1'},}}"))
+        self.assertIsNotNone(check("{{y:{TRUE,'01'},}}"))
+
+    def test_collection_field_location(self):
+        normal = Outcome("normal")
+        acl = (normal, ["ASL-BITS 1 W @global 0 bank.low 0 0"])
+        def check(name):
+            return compare_results(acl, (normal, [f"node\t0\tW0:{name}=''"]), [], False)
+        self.assertIsNone(check("bank.low"))
+        self.assertIsNotNone(check("bank.high"))
+        self.assertIsNotNone(check("bank"))
+
     def test_scope_and_event_renaming(self):
         left = Graph({1: ("R", "f", 6, "x", 3), 2: ("R", "f", 9, "x", 3)},
                      {(1, "po", 2)})
@@ -71,6 +89,16 @@ class ComparisonTests(unittest.TestCase):
         self.assertIsNotNone(compare_results(acl, candidate("'1'"), [], False))
         with self.assertRaises(ValueError):
             compare_results((normal, acl[1][:-1]), candidate("'001'"), [], False)
+
+    def test_synthetic_exception_access_records(self):
+        normal = Outcome("normal")
+        acl = (normal, ["ASL-EXCEPTION 0 W 0", "END-RECORD",
+                        "ASL-EXCEPTION 1 R 0", "END-RECORD", "ASL-EDGE 0 :ASLPO 1"])
+        def candidate(slot):
+            return (normal, ["node\t3\tW0:thrown-1={}", f"node\t4\tR0:thrown-{slot}={{}}",
+                             "edge\t3\tpo\t4"])
+        self.assertIsNone(compare_results(acl, candidate(1), [], False))
+        self.assertIsNotNone(compare_results(acl, candidate(2), [], False))
 
     def test_equal_exceptions_keep_their_storage_identity(self):
         def access(direction, slot):

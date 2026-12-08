@@ -25,9 +25,10 @@ data dependence, or control dependence.")
   ((id natp "Event ID allocated from the current graph context.")
    (direction graph-direction-p "Kind of access.")
    (scope "Local accesses use the active call scope, or @(':entry') outside a call.
-           Global and raw memory accesses use @(':global') and @(':memory'), respectively.")
+           Global, raw memory and synthetic exception accesses use @(':global'), @(':memory')
+           and @(':exception'), respectively.")
    (identifier "Storage name, including a synthetic name such as @('return-0'),
-                or the concrete byte address for a raw memory access.")
+                the concrete byte address for a raw memory access, or the fresh numeric location of an exception.")
    (value val "ASL value read or written. A memory access carries a bitvector of the access width."))
   :layout :list
   :short "A single storage access in the raw ASL execution graph.")
@@ -54,8 +55,7 @@ a conditional evaluates its guard and selects a literal."))
   :short "Graph produced by evaluating an ASL subcomputation."
   :long "<p>An empty fragment has empty nodes, edges, and outputs. Parallel composition
 combines both output sets. Ordered composition connects the left outputs to the right nodes
-and exposes the right outputs. Program-order composition with an event-free right operand
-keeps the left outputs for the following statement.</p>")
+and exposes the right outputs, including an empty output set.</p>")
 
 (fty::deflist fragment-list :elt-type execution-fragment :true-listp t
   :short "One fragment per expression, in source order. An empty list represents zero
@@ -71,6 +71,9 @@ subprogram advances this shared supply. Returning to the caller preserves the ad
    (scope "Scope for local accesses, initially @(':entry'). Call entry installs a fresh
 @(see graph-call-scope) and call exit restores the caller. Reading a pending return slot
 temporarily installs its producer's scope.")
+   (exception-slot acl2::maybe-natp "Fresh location of a propagating ASL exception, initially nil.
+An explicit throw uses its write event ID as the location. Unmatched catches and call
+unwinding forward it. A selected handler consumes it; a new throw sets a new location.")
    (return-values vallist-p "Values of pending numbered return slots, in slot order.
 A syntactic tuple return supplies one entry per component. Other value returns supply one
 entry, which may itself be a tuple. Call entry clears the list. Fallthrough, bare return,
@@ -127,11 +130,7 @@ described below.</p>")
     (make-execution-fragment
      :nodes (append l.nodes r.nodes)
      :edges (append l.edges r.edges (and label (graph-cross-edges l.outputs label r.nodes)))
-     ;; An event-free trailing statement (e.g. return;) leaves the
-     ;; preceding statement at the program-order boundary.
-     :outputs (cond ((not label) (append l.outputs r.outputs))
-                    ((and (eq label :aslpo) (not r.nodes)) l.outputs)
-                    (t r.outputs)))))
+     :outputs (if label r.outputs (append l.outputs r.outputs)))))
 
 (define initial-graph-context ((memory-reads true-listp))
   :returns (context graph-context-p)
@@ -153,6 +152,57 @@ described below.</p>")
 (defmacro with-graph-access (dir storage name val body)
   `(let ((context (graph-access ,dir ,storage ,name ,val context))) ,body))
 
+(define graph-exception-access ((dir graph-direction-p) (value val-p) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (b* (((graph-context c) context)
+       (id (nfix c.next-id))
+       ;; A direct eval_catchers-graph invocation may supply an external
+       ;; exception value without a preceding write in this execution.
+       (slot (if (eq dir :write) id (or c.exception-slot id)))
+       (node (graph-node id dir :exception slot value))
+       (leaf (make-execution-fragment :nodes (list node) :outputs (list id))))
+    (change-graph-context context :next-id (+ 1 id)
+                          :exception-slot (and (eq dir :write) slot)
+                          :fragment (compose-fragments c.fragment
+                                                       (if (eq dir :write) :asldata :aslpo)
+                                                       leaf))))
+
+(define graph-catch-binding ((name identifier-p) (value val-p) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (b* ((thrown (graph-context->fragment context))
+       (context (change-graph-context context :fragment (make-execution-fragment)))
+       (context (graph-exception-access :read value context))
+       (context (graph-access :write :local name value context)))
+    (change-graph-context context :fragment
+                          (compose-fragments thrown :aslpo (graph-context->fragment context)))))
+
+(defmacro with-exception-handler (name value body)
+  `(b* ((incoming-slot (graph-context->exception-slot context))
+        (context ,(if name `(graph-catch-binding ,name ,value context)
+                    '(change-graph-context context :exception-slot nil)))
+        ((mv result orac context) (with-graph-composition :aslpo ,body))
+        (context (if (eval_result-case result
+                       :ev_throwing (not result.throwdata)
+                       :otherwise nil)
+                     (change-graph-context context :exception-slot incoming-slot)
+                   context)))
+     (mv result orac context)))
+
+(defmacro graph-throw-env (env sequential-env)
+  ;; EvalSubprogram propagates the throwing configuration. EvalCall restores
+  ;; the caller's locals once the exception crosses the actual call boundary.
+  (declare (ignore sequential-env))
+  env)
+
+(defmacro with-handler-scope (name body)
+  ;; Normal fallthrough removes the binding in the shared evaluator. A
+  ;; throwing block also carries a local environment out of the handler.
+  `(b* (((mv result orac context) ,body))
+     (mv (eval_result-case result
+           :ev_throwing (change-ev_throwing result :env (remove_local_identifier result.env ,name))
+           :otherwise result)
+         orac context)))
+
 (defmacro with-scalar-return (val body)
   `(b* ((context (graph-access :write :local "return-0" ,val context))
         (context (change-graph-context context :return-values (list ,val) :return-scope (graph-context->scope context))))
@@ -171,6 +221,37 @@ described below.</p>")
         ((mv result orac context) ,body))
      (mv result orac (change-graph-context
                  context :fragment (compose-fragments prior ,label (graph-context->fragment context))))))
+
+(defmacro with-rule-composition (label outcome body)
+  ;; A short-circuit premise returns its configuration directly. Only the
+  ;; stated conclusion combines the premise graphs (ASLFormal, rule macros).
+  `(b* ((prior (graph-context->fragment context))
+        (context (change-graph-context context :fragment (make-execution-fragment)))
+        ((mv result orac context) ,body))
+     (mv result orac
+         (if (and (eval_result-case result :ev_normal)
+                  ,(if (eq outcome :continuing)
+                       '(control_flow_state-case (ev_normal->res result) :continuing)
+                     t))
+             (change-graph-context context :fragment
+                                   (compose-fragments prior ,label (graph-context->fragment context)))
+           context))))
+
+(acl2::def-b*-binder graph-order
+  :decls ((declare (ignore acl2::args)))
+  :body (if (cdr acl2::forms)
+            `(with-rule-composition ,@acl2::forms ,acl2::rest-expr)
+          `(with-graph-composition ,(car acl2::forms) ,acl2::rest-expr)))
+
+(define graph-for-step ((name identifier-p) (old integerp) (new integerp)
+                        (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (b* ((body (graph-context->fragment context))
+       (context (change-graph-context context :fragment (make-execution-fragment)))
+       (context (graph-access :read :local name (v_int old) context))
+       (context (graph-access :write :local name (v_int new) context)))
+    (change-graph-context context :fragment
+                          (compose-fragments body :aslpo (graph-context->fragment context)))))
 
 (define return-slot-name ((index natp))
   :returns (name identifier-p :hints (("Goal" :in-theory (enable identifier-p))))
@@ -286,7 +367,7 @@ described below.</p>")
 (defmacro with-formal-graphs (names values pnames params body)
   `(b* ((context (bind-formal-graphs ,names ,values call-arguments context))
         (context (bind-formal-graphs ,pnames ,params call-parameters context)))
-     (with-graph-composition :aslpo ,body)))
+     (with-rule-composition :aslpo :normal ,body)))
 
 (defmacro with-graph-call (name body)
   `(b* ((caller (graph-context->scope context))
@@ -294,7 +375,7 @@ described below.</p>")
         (call-parameters (graph-context->parameters context))
         (id (nfix (graph-context->next-id context)))
         (context (change-graph-context context :next-id (+ 1 id) :scope (graph-call-scope ,name id)
-                                       :return-values nil :return-scope nil :arguments nil :parameters nil))
+                                       :exception-slot nil :return-values nil :return-scope nil :arguments nil :parameters nil))
         ((mv result orac context) ,body))
      (mv result orac (change-graph-context context :scope caller))))
 
@@ -446,7 +527,10 @@ described below.</p>")
     (('define fn . rest)
      (if (member-eq fn '(eval_expr eval_stmt eval_call))
        (append (list 'define fn) (butlast rest 1)
-             (list (list 'with-graph-composition nil (wrap-graph-evaluator-bodies (car (last rest))))))
+             (list (append (if (eq fn 'eval_expr)
+                               '(with-rule-composition nil :normal)
+                             '(with-graph-composition nil))
+                           (list (wrap-graph-evaluator-bodies (car (last rest)))))))
        (cons 'define (wrap-graph-evaluator-bodies (cdr form)))))
     (& (if (atom form) form
          (cons (wrap-graph-evaluator-bodies (car form))
