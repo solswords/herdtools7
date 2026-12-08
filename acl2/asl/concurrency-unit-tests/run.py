@@ -223,8 +223,10 @@ def herd_graph(lines, reads):
     def parse_value(value):
         if value in ("TRUE", "FALSE"):
             return ("bool", value == "TRUE")
+        if value.startswith("{") and ":" in value and value.endswith("}"):
+            return ("record", herd_exception_fields(value[1:-1]))
         if value.startswith("{"):
-            # Herd prints tuples with braces. Record field syntax remains unsupported.
+            # Herd also prints positional tuple values with braces.
             items = value.replace("{", "[").replace("}", "]")
             items = items.replace("TRUE", "true").replace("FALSE", "false")
             items = re.sub(r"'([01]*)'", lambda m: json.dumps(
@@ -252,6 +254,8 @@ def herd_graph(lines, reads):
             elif thrown := re.fullmatch(r"([RW])0:thrown-(\d+)=\{(.*)\}", action):
                 g.add(int(i), (thrown[1], "@thrown", int(thrown[2]), "exception",
                                herd_exception_fields(thrown[3])))
+            elif shared := re.fullmatch(r"([RW])0:(\w+)=(.+)", action):
+                g.add(int(i), (shared[1], "@global", 0, shared[2], parse_value(shared[3])))
             elif action.startswith("Branching("):
                 g.add(int(i), ("branch", "", 0, action, None))
             else:
@@ -311,19 +315,29 @@ def acl_result(args, source, tmp, reads):
     if lines == ["normal"]:
         return Outcome("normal"), graph_lines[1:]
     if lines[0].startswith("throw "):
-        fields = []
-        for field_line in lines[1:]:
-            parts = field_line.split()
-            if len(parts) < 4 or parts[0] != "FIELD":
-                raise ValueError(f"unsupported ACL2 exception field: {field_line}")
-            _, name, kind, *values = parts
-            typed = (kind, *(values if kind == "bool" else map(int, values)))
-            fields.append((name, typed))
-        return Outcome("throw", lines[0][6:], tuple(sorted(fields))), graph_lines[1:]
+        return Outcome("throw", lines[0][6:], acl_record_fields(lines[1:])), graph_lines[1:]
     raise ValueError(f"unsupported ACL2 outcome: {terminal.strip()}")
 
 
+def acl_record_fields(lines):
+    fields = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4 or parts[0] != "FIELD":
+            raise ValueError(f"unsupported ACL2 record field: {line}")
+        _, name, kind, *values = parts
+        if kind == "bool" and values in (["TRUE"], ["FALSE"]):
+            typed = (kind, values[0])
+        elif (kind == "bits" and len(values) == 2) or (kind == "int" and len(values) == 1):
+            typed = (kind, *map(int, values))
+        else:
+            raise ValueError(f"unsupported ACL2 record field: {line}")
+        fields.append((name, typed))
+    return tuple(sorted(fields))
+
+
 def acl_graph(lines):
+    lines = iter(lines)
     g = Graph()
     for line in lines:
         fields = line.split()
@@ -337,6 +351,16 @@ def acl_graph(lines):
             if value not in ("TRUE", "FALSE"):
                 raise ValueError(f"invalid boolean: {value}")
             g.add(int(i), (d, fn, int(scope), name, ("bool", value == "TRUE")))
+        elif fields[0] == "ASL-RECORD":
+            _, i, d, fn, scope, name = fields
+            items = []
+            for item in lines:
+                if item == "END-RECORD":
+                    break
+                items.append(item)
+            else:
+                raise ValueError("unterminated ACL2 record")
+            g.add(int(i), (d, fn, int(scope), name, ("record", acl_record_fields(items))))
         elif fields[0] == "ASL-TUPLE":
             _, i, d, fn, scope, name, value = fields
             g.add(int(i), (d, fn, int(scope), name, tuple_value(value)))

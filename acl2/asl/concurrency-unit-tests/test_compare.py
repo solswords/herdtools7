@@ -61,6 +61,29 @@ class ComparisonTests(unittest.TestCase):
                 self.assertEqual(compare_results(acl, herd, [], False) is None,
                                  candidate == value)
 
+    def test_named_exception_event(self):
+        normal = Outcome("normal")
+        acl = (normal, ["ASL-RECORD 1 R main 0 pending", "FIELD code int -3",
+                        "FIELD mask bits 3 1", "END-RECORD"])
+        def candidate(mask):
+            return (normal, [f"node\t4\tR0:main.2.pending={{mask:{mask},code:-3,}}"])
+        self.assertIsNone(compare_results(acl, candidate("'001'"), [], False))
+        self.assertIsNotNone(compare_results(acl, candidate("'1'"), [], False))
+        with self.assertRaises(ValueError):
+            compare_results((normal, acl[1][:-1]), candidate("'001'"), [], False)
+
+    def test_equal_exceptions_keep_their_storage_identity(self):
+        def access(direction, slot):
+            return (direction, "@thrown", slot, "exception", (("payload", ("int", 7)),))
+        nodes = {0: access("W", 1), 1: access("R", 1),
+                 2: access("W", 2), 3: access("R", 2)}
+        order = {(0, "po", 1), (1, "po", 2), (2, "po", 3)}
+        expected = Graph(nodes, order)
+        renamed = {i: access(n[0], n[2] + 5) for i, n in nodes.items()}
+        self.assertIsNone(compare(Graph(renamed, order), expected))
+        renamed[3] = access("R", 6)
+        self.assertIsNotNone(compare(Graph(renamed, order), expected))
+
     def test_missing_repeated_access(self):
         node = ("R", "main", 0, "x", 1)
         self.assertIsNotNone(compare(Graph({1: node, 2: node}), Graph({3: node})))

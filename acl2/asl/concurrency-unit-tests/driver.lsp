@@ -19,6 +19,17 @@
               (and (consp (cdr x)) (cw ","))
               (unit-print-tuple-items (cdr x))))))
 
+(define unit-print-throw-fields ((fields val-imap-p))
+  :measure (acl2-count fields)
+  (b* (((when (omap::emptyp fields)) nil)
+       ((mv name value) (omap::head fields))
+       (- (val-case value
+            :v_int (cw "FIELD ~s0 int ~x1~%" name value.val)
+            :v_bool (cw "FIELD ~s0 bool ~s1~%" name (if value.val "TRUE" "FALSE"))
+            :v_bitvector (cw "FIELD ~s0 bits ~x1 ~x2~%" name value.len value.val)
+            :otherwise (cw "UNSUPPORTED-FIELD ~s0~%" name))))
+    (unit-print-throw-fields (omap::tail fields))))
+
 ;; Emit records for the deterministic scalar fragment covered by this suite.
 ;; Unsupported action shapes are a harness error, never an omitted event.
 (define unit-print-node ((node graph-node-p))
@@ -28,19 +39,24 @@
                    (val-case n.value :v_bitvector)))
         (cw "ASL-MEMORY ~x0 ~s1 ~x2 ~x3 ~x4~%" n.id dir n.identifier
             (v_bitvector->len n.value) (v_bitvector->val n.value)))
-       ((unless (and (graph-call-scope-p n.scope) (stringp n.identifier)))
+       (globalp (eq n.scope :global))
+       ((unless (and (or globalp (graph-call-scope-p n.scope)) (stringp n.identifier)))
         (cw "ASL-UNSUPPORTED ~x0~%" node))
-       ((graph-call-scope scope) n.scope))
+       (fn (if globalp "@global" (graph-call-scope->function n.scope)))
+       (frame (if globalp 0 (graph-call-scope->id n.scope))))
     (val-case n.value
-      :v_array (progn$ (cw "ASL-TUPLE ~x0 ~s1 ~s2 ~x3 ~s4 " n.id dir scope.function scope.id n.identifier)
+      :v_record (progn$ (cw "ASL-RECORD ~x0 ~s1 ~s2 ~x3 ~s4~%" n.id dir fn frame n.identifier)
+                        (unit-print-throw-fields n.value.rec)
+                        (cw "END-RECORD~%"))
+      :v_array (progn$ (cw "ASL-TUPLE ~x0 ~s1 ~s2 ~x3 ~s4 " n.id dir fn frame n.identifier)
                        (unit-print-tuple-value n.value)
                        (cw "~%"))
       :v_bitvector (cw "ASL-BITS ~x0 ~s1 ~s2 ~x3 ~s4 ~x5 ~x6~%"
-                       n.id dir scope.function scope.id n.identifier n.value.len n.value.val)
+                       n.id dir fn frame n.identifier n.value.len n.value.val)
       :v_bool (cw "ASL-BOOL ~x0 ~s1 ~s2 ~x3 ~s4 ~s5~%"
-                  n.id dir scope.function scope.id n.identifier (if n.value.val "TRUE" "FALSE"))
+                  n.id dir fn frame n.identifier (if n.value.val "TRUE" "FALSE"))
       :v_int (cw "ASL-NODE ~x0 ~s1 ~s2 ~x3 ~s4 ~x5~%"
-                 n.id dir scope.function scope.id n.identifier n.value.val)
+                 n.id dir fn frame n.identifier n.value.val)
       :otherwise (cw "ASL-UNSUPPORTED ~x0~%" node))))
 
 (define unit-print-nodes ((nodes graph-nodes-p))
@@ -53,17 +69,6 @@
        ((graph-edge edge) (car edges))
        (- (cw "ASL-EDGE ~x0 ~x1 ~x2~%" edge.source edge.label edge.target)))
     (unit-print-edges (cdr edges))))
-
-(define unit-print-throw-fields ((fields val-imap-p))
-  :measure (acl2-count fields)
-  (b* (((when (omap::emptyp fields)) nil)
-       ((mv name value) (omap::head fields))
-       (- (val-case value
-            :v_int (cw "FIELD ~s0 int ~x1~%" name value.val)
-            :v_bool (cw "FIELD ~s0 bool ~s1~%" name (if value.val "TRUE" "FALSE"))
-            :v_bitvector (cw "FIELD ~s0 bits ~x1 ~x2~%" name value.len value.val)
-            :otherwise (cw "UNSUPPORTED-FIELD ~s0~%" name))))
-    (unit-print-throw-fields (omap::tail fields))))
 
 (define unit-print-outcome ((result eval_result-p))
   (eval_result-case result

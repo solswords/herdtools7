@@ -57,7 +57,8 @@ visible and fail the comparison.
   and branch events. Neither mode checks normal return values separately, fragment
   output sets, register ports, or memory-model relations.
 - The supported cases use a single raw candidate, integer, boolean and bitvector
-  local accesses, nested tuple values containing integers, bitvectors or booleans,
+  local and global accesses, named record fields of these types, nested tuple
+  values containing integers, bitvectors or booleans,
   and plain memory primitives with concrete addresses. For
   the read fixture, a supplied integer binds the fresh Herd read symbol and
   its `ToBV` constraint determines the bitvector written to the return slot.
@@ -92,6 +93,31 @@ Use full mode to include the top-level return-slot events:
 | `independent-return` | An unrelated local write precedes a literal return. |
 | `procedure-fallthrough`, `procedure-bare-return` | A procedure completes without producing a return value. |
 | `throw-before-return`, `uncaught-return` | A throwing callee produces no normal result. Main catches the throw in the first case; the second checks the terminal type, payload, and graph through the throw. |
+
+## Exception coverage
+
+Run `python3 run.py cases/exception-*.asl cases/catch-rethrow.asl` for the
+exception-focused cases. The existing loop, conditional, and call fixtures
+also throw during evaluation of guards, arguments, or tuple components.
+
+| Fixtures (after `exception-`) | Observable distinction |
+| --- | --- |
+| `try-continues`, `try-returns` | A normal body can fall through or return. Neither path enters a handler or the fallback. |
+| `handler-selection`, `first-matching-handler`, `otherwise-continues` | Two types with identical field declarations still dispatch by type name. A later matching arm wins over a preceding mismatch; the first of two matching arms wins. The fallback sees a local written before the throw. |
+| `unused-named-handler`, `named-binding-lifetime` | Binding the exception requires a read even if the handler ignores it. A continuing handler updates enclosing storage, and its binding name can be reused afterward. |
+| `unmatched-unwinds`, `recursive-unwind` | An unmatched inner try and multiple invocations propagate to the caller. Marker statements after the throwing calls are skipped. |
+| `fresh-identical-throws`, `nested-active-handlers` | Equal payloads from separate calls have distinct exception locations. After a nested catch, an outer handler can still explicitly throw its own original value. |
+| `rethrow-preserves-fields`, `same-type-replacement`, `handler-replaces-throw`, `otherwise-throws` | Compare explicit rethrow with raising a new value of the same or a different type. A sibling handler does not intercept a throw from a selected handler. The mixed payload includes a negative integer, false, and a bitvector with leading zeros. |
+| `payload-evaluation-throws`, `empty-uncaught` | If construction of a payload throws, the inner exception escapes construction. A zero-field exception still has a type and a synthetic write. |
+| `body-error-bypasses-handler`, `handler-error-bypasses-outer` | A dynamic assertion error bypasses an enclosing catch, including its fallback. The runner checks the error code only. |
+
+Named exception accesses use the same field names, types, and widths as the
+terminal payload comparison. The original `catch-rethrow` fixture also
+compares global marker accesses. Its raw Herd graph includes an initializer
+write because Herd records global initialization. A certified ACL2 regression
+checks that an unmatched catcher propagates the incoming exception and graph,
+and that a continuing named handler removes its binding while retaining a
+write to enclosing storage. [ACL2 regression book](../concurrent-interp-tests.lisp)
 
 ## Original 11 fixtures before scalar return support
 
