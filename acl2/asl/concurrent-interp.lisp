@@ -1,6 +1,6 @@
 (in-package "ASL")
 
-(include-book "interp")
+(include-book "toplevel")
 (include-book "interp-mods")
 (local (include-book "interp-theory"))
 (acl2::set-ruler-extenders :all)
@@ -208,12 +208,132 @@ described below.</p>")
         (context (change-graph-context context :return-values (list ,val) :return-scope (graph-context->scope context))))
      ,body))
 
-(defmacro with-prepared-write (target env val body)
-  `(b* ((desc (prepared-lexpr->desc ,target))
-        ((unless (prepared-lexpr_desc-case desc :prle_var)) ,body)
-        (name (prle_var->name desc))
-        (storage (if (env_result-case (env-find name ,env) :lk_local) :local :global)))
-     (with-graph-access :write storage name ,val ,body)))
+(define graph-collection-field-nodes ((dir graph-direction-p) (base identifier-p)
+                                 (fields identifierlist-p) (operand val-p)
+                                 (context graph-context-p))
+  :returns (new-context graph-context-p)
+  :guard-hints (("Goal" :in-theory (enable identifier-p)))
+  (b* (((when (atom fields)) (graph-context-fix context))
+       (field (identifier-fix (car fields)))
+       (lookup (and (eq dir :read) (get_field field operand)))
+       ((when (and lookup (not (eval_result-case lookup :ev_normal)))) (graph-context-fix context))
+       (value (if lookup (ev_normal->res lookup) operand))
+       (prior (graph-context->fragment context))
+       (context (change-graph-context context :fragment (make-execution-fragment)))
+       (context (graph-access dir :global (str::cat base "." field) value context))
+       (context (change-graph-context context :fragment
+                                      (compose-fragments prior nil (graph-context->fragment context)))))
+    (graph-collection-field-nodes dir base (cdr fields) operand context)))
+
+(define graph-collection-fields ((dir graph-direction-p) (base identifier-p)
+                                (fields identifierlist-p) (operand val-p) (context graph-context-p))
+  :short "Compose parallel field accesses with the incoming fragment."
+  :long "<p>Reads select individual values from the stored record. LESetCollectionFields
+labels each write with the assignment operand and splits the bits in the environment.</p>"
+  :returns (new-context graph-context-p)
+  (b* ((prior (graph-context->fragment context))
+       (context (change-graph-context context :fragment (make-execution-fragment)))
+       (context (graph-collection-field-nodes dir base fields operand context)))
+    (change-graph-context context :fragment
+                          (compose-fragments prior (and (eq dir :write) :asldata)
+                                             (graph-context->fragment context)))))
+
+;; Each projection reads the underlying location again as recursion walks the
+;; prepared target back to its storage. Its indices and slices are already values.
+(define prepared-storage-base ((lx prepared-lexpr-p))
+  :returns (base (implies base (prepared-lexpr-p base)))
+  (let ((desc (prepared-lexpr->desc lx)))
+    (prepared-lexpr_desc-case desc
+      :prle_slice desc.base
+      :prle_setarray desc.base
+      :prle_setfield desc.base
+      :prle_setfields desc.base
+      :otherwise nil))
+  ///
+  (defret count-of-prepared-storage-base
+    (implies base (< (prepared-lexpr-count base) (prepared-lexpr-count lx)))
+    :rule-classes :linear))
+
+(define graph-prepared-read ((lx prepared-lexpr-p) (env env-p) (context graph-context-p))
+  :measure (prepared-lexpr-count lx)
+  :returns (new-context graph-context-p)
+  (b* ((base (prepared-storage-base lx))
+       ((when base) (graph-prepared-read base env context))
+       (desc (prepared-lexpr->desc lx)))
+    (prepared-lexpr_desc-case desc
+      :prle_var (let ((look (env-find desc.name env)))
+                  (env_result-case look
+                    :lk_local (graph-access :read :local desc.name look.val context)
+                    :lk_global (graph-access :read :global desc.name look.val context)
+                    :otherwise (graph-context-fix context)))
+      :prle_setcollectionfields
+      (b* ((lookup (env-find-global desc.base env)))
+        (eval_result-case lookup
+          :ev_normal (graph-collection-fields :read desc.base desc.fields lookup.res context)
+          :otherwise (graph-context-fix context)))
+      :otherwise (graph-context-fix context))))
+
+(defines graph-prepared-write
+  (define graph-prepared-write ((lx prepared-lexpr-p) (env env-p) (updated env-p)
+                                (rhs val-p) (context graph-context-p))
+    :measure (prepared-lexpr-count lx)
+    :returns (new-context graph-context-p)
+    (b* ((base (prepared-storage-base lx))
+         ((when base)
+          (b* ((context (graph-prepared-read base env context))
+               (lookup (read-prepared-lexpr updated base)))
+            (eval_result-case lookup
+              :ev_normal (graph-prepared-write base env updated lookup.res context)
+              :otherwise context)))
+         (desc (prepared-lexpr->desc lx)))
+      (prepared-lexpr_desc-case desc
+        :prle_var (graph-access :write (if (env_result-case (env-find desc.name env) :lk_local)
+                                           :local :global)
+                                desc.name rhs context)
+        :prle_setcollectionfields
+        (graph-collection-fields :write desc.base desc.fields rhs context)
+        :prle_destructuring
+        (b* (((unless (val-case rhs :v_array)) (graph-context-fix context))
+             (prior (graph-context->fragment context))
+             (context (change-graph-context context :fragment (make-execution-fragment)))
+             (context (graph-prepared-writes desc.elts (v_array->arr rhs) env
+                                             (execution-fragment->outputs prior) context))
+             (parts (graph-context->fragment context)))
+          (change-graph-context context :fragment
+                                (change-execution-fragment (compose-fragments prior nil parts)
+                                                           :outputs (execution-fragment->outputs parts))))
+        :otherwise (graph-context-fix context))))
+  (define graph-prepared-writes ((targets prepared-lexpr-list-p) (values vallist-p)
+                                 (env env-p) (outputs acl2::nat-listp) (context graph-context-p))
+    :measure (prepared-lexpr-list-count targets)
+    :returns (new-context graph-context-p)
+    (b* (((unless (and (consp targets) (consp values))) (graph-context-fix context))
+         (result (assign-prepared-lexpr env (car targets) (car values)))
+         ((unless (eval_result-case result :ev_normal)) (graph-context-fix context))
+         (updated (ev_normal->res result))
+         (prior (graph-context->fragment context))
+         (context (change-graph-context context :fragment (make-execution-fragment :outputs outputs)))
+         (context (graph-prepared-write (car targets) env updated (car values) context))
+         (context (change-graph-context context :fragment
+                                        (compose-fragments prior :aslpo (graph-context->fragment context)))))
+      (graph-prepared-writes (cdr targets) (cdr values) updated outputs context)))
+  :verify-guards nil
+  ///
+  (verify-guards graph-prepared-write))
+
+(defmacro with-remaining-checks (checks body)
+  ;; The value is already known, but each matcher or constraint contributes
+  ;; its graph and can complete abnormally.
+  `(b* (((evoo-graph &) ,checks)) ,body))
+
+(defmacro with-prepared-write (target env updated val body)
+  `(b* ((preparation (graph-context->fragment context))
+        (context (change-graph-context context :fragment rhs-fragment))
+        (context (graph-prepared-write ,target ,env ,updated ,val context))
+        (context (change-graph-context context :fragment
+                                       (compose-fragments preparation :asldata
+                                                          (graph-context->fragment context)))))
+     ,body))
 
 (defmacro with-graph-composition (label body)
   `(b* ((prior (graph-context->fragment context))
@@ -576,3 +696,38 @@ described below.</p>")
 
 (verify-guards eval_expr-graph-fn
   :hints (("Goal" :do-not-induct t)))
+
+(define eval_globals-graph ((env env-p) (decls ast-p) (context graph-context-p)
+                            &key (orac 'orac))
+  :short "Evaluate global initializers in declaration order, threading the graph into main."
+  :long "<p>EvalGlobals orders each initializer after its predecessors. DeclareGlobal
+updates the environment without adding an identifier access to the graph.</p>"
+  :measure (len decls)
+  :returns (mv (res env_eval_result-p) new-orac (new-context graph-context-p))
+  (b* (((when (atom decls)) (mv (ev_normal (env-fix env)) orac (graph-context-fix context)))
+       (decl (decl->desc (car decls)))
+       ((unless (decl_desc-case decl :d_globalstorage))
+        (eval_globals-graph env (cdr decls) context))
+       ((global_decl d) (d_globalstorage->decl decl))
+       ((unless d.initial_value)
+        (mv (ev_error "TypeInferenceNeeded" decl nil) orac (graph-context-fix context)))
+       ((mv result orac context)
+        (with-graph-composition :aslpo
+          (eval_expr-graph env d.initial_value :clk *eval_global-initial-clock*)))
+       ((unless (eval_result-case result :ev_normal))
+        (mv (eval_result-nonnormal-fix result) orac context))
+       ((expr_result iv) (ev_normal->res result)))
+    (eval_globals-graph (declare_global iv.env d.name iv.val) (cdr decls) context)))
+
+(define eval_main-graph ((tenv static_env_global-p) (ast ast-p) (context graph-context-p)
+                         &key (orac 'orac))
+  :short "Initialize global storage, then run main with the same event supply and memory inputs."
+  :returns (mv (result func_eval_result-p) new-orac (new-context graph-context-p))
+  (b* ((env (make-env :local (empty-local-env) :global (make-global-env :static tenv)))
+       ((mv initialized orac context) (eval_globals-graph env ast context))
+       ((when (eval_result-case initialized :ev_throwing))
+        (evo_error-graph "DE_UE: uncaught exception in global initialization" nil nil))
+       ((evo-graph env) initialized)
+       ((evo-graph main) (find_main tenv)))
+    (with-graph-composition :aslpo
+      (with-consumed-return (eval_subprogram-graph env main nil nil :clk *main-initial-clock*)))))

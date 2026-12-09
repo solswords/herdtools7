@@ -201,7 +201,7 @@ index helper leaves a call frame in the graph each time it runs.
 | `storage-record-*`, `storage-collection-*`, `storage-accessor-bitfield` | Equal-valued constructor inputs in reversed field order, record copies, reversed multi-field readback with unequal widths, preserved siblings, slices nested inside fields, and a bitfield update through a getter and setter. Collection field locations are compared individually. |
 | `storage-slice-*` | Computed ranges and widths, signed integer slicing, disjoint and repeated bit positions, overlapping writes, out-of-range slices, and zero-width reads starting inside and just past the word. |
 | `storage-destructure-prepared-index`, `storage-discard-evaluates-rhs` | An earlier tuple destination changes the variable used by a later index. A discarded assignment has an observable RHS call. |
-| `storage-pattern-range-endpoints`, `storage-*-type*` | Inclusive and reversed ranges, dynamic integer bounds, and a failed tuple type check in a discarded component. |
+| `storage-pattern-range-endpoints`, `storage-*-type*` | Inclusive and reversed ranges, dynamic integer bounds, and a failed tuple type check in a discarded component. The two `storage-*-all-bounds` cases put a matching alternative first so that reads from later alternatives remain observable. |
 
 For the four invalid array accesses, the out-of-range bit read, and the
 zero-width read starting just past the word, standalone ASLRef reports

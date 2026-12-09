@@ -96,6 +96,13 @@ one statement and returns three values.
                  :context (initial-graph-context memory-reads))
 ```
 
+To include global initialization and the invocation of `main`, use the
+typed program and its static environment:
+
+```lisp
+(eval_main-graph tenv ast (initial-graph-context memory-reads) :orac orac)
+```
+
 The values are the usual evaluation result, the updated oracle, and the graph
 context. Start each independent execution with a fresh context. Read the graph
 with `graph-context->fragment`. Its `nodes`, `edges`, and `outputs` fields
@@ -114,8 +121,8 @@ also records the processor. This interpreter currently describes one execution
 on one thread.
 
 The implemented rules cover identifier reads, scalar declarations and
-assignments (including the prepared scalar target in the development ASL
-revision), independent ordinary binary operands, conditional expressions,
+assignments, prepared array, slice, record, collection and destructuring
+targets in the development ASL revision, independent ordinary binary operands, conditional expressions,
 short-circuit operators, conditional statements, statement sequencing, and
 `for`, `while`, and `repeat` loops.
 The concurrent interpreter recognizes the pseudo-architecture names
@@ -131,8 +138,7 @@ value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
 
 - Graph generation is partial. The evaluator can return a normal ASL result
   for a construct whose graph annotations are incomplete. In particular,
-  primitive return slots, compound l-values, collection fields,
-  patterns, and type checks still need rule-by-rule work.
+  primitive return slots and memory address dependencies still need work.
   Direct calls retain the sequential singleton-array value for tuple returns.
   The graph context also records the scoped return slots.
   Fragments collected before an interpreter error are diagnostic.
@@ -304,14 +310,22 @@ milestones. [ASL rules](../../asllib/doc/asl.spec) · [Herd ASL backend](../../h
 3. **Exceptional and conditional control flow (implemented for the ASLv1 rules above).**
    The exception, conditional, and loop fixtures check handler selection,
    return and throw propagation, graph dependencies, and iteration boundaries.
-4. **Complete storage, structured values, and remaining expression rules.**
-   Extend the harness to represent globals, booleans, records, and arrays as
-   each becomes necessary. Evaluate global initializers with the concurrent
-   evaluator. Cover prepared l-values, array indices, slices, record and
-   collection fields, tuple declarations, patterns, and runtime type checks.
-   Use a readback or downstream assignment to expose fragment outputs. In
-   particular, check that an indexed update evaluates the index once and
-   preserves the separate dependencies of the index and replacement value.
+4. **Global storage and structured operations (implemented).** The concurrent
+   entry point `eval_main-graph` evaluates global initializers before entering
+   main and threads their event supply and memory inputs through the call.
+   EvalGlobals orders initializer graphs. DeclareGlobal updates storage
+   without emitting a declaration write. An explicit assignment to a global
+   produces a write in the shared global scope.
+
+   On the prepared-target path, indices and slice bounds are evaluated once.
+   Their outputs data-order the assignment fragment. The replacement value
+   and reads of the old container supply the recursive write. Destructuring
+   uses the environment from each preceding write. Collection field accesses
+   use individual global names such as `bank.lo`. The checked-in
+   LESetCollectionFields rule attaches the full RHS to each field write,
+   while readback observes the field's stored bits. Herd emits declaration
+   writes and labels collection writes with the individual field values.
+   Direct ACL2 regressions check the specification graphs for these cases.
 5. **Finish the primitive contract and concrete replay.** Compare the address
    and write-data contributions independently, including Herd's address ports.
    Check raw access widths and attributes, then enumerate the architectural

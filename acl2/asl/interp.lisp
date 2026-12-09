@@ -1363,7 +1363,7 @@ return an error."
          (erase-graph-annotations (cdr x)))
         ((member-eq (car x) '(with-assignment-graph with-declaration-writes
                               with-tuple-return with-call-result with-formal-graphs
-                              with-exception-handler with-handler-scope graph-throw-env
+                              with-exception-handler with-handler-scope graph-throw-env with-remaining-checks
                               with-primitive-actuals with-empty-parts
                               with-graph-access with-rule-composition with-graph-composition
                               with-graph-memory with-consumed-return with-scalar-return with-prepared-write))
@@ -1721,6 +1721,7 @@ be updated since expressions can include function calls."
                                                                (local-env->storage (env->local env))
                                                                (global-env->storage (env->global env)))))))
            :e_pattern (b* (((evoo (expr_result v1)) (eval_expr env desc.expr))
+                           ((graph-order) :asldata :normal)
                            ((evoo val) (eval_pattern_matcher v1.env v1.val desc.pattern)))
                         (evo_normal (expr_result val v1.env)))
            :e_unop ;; anna
@@ -1825,7 +1826,8 @@ be updated since expressions can include function calls."
            :e_getcollectionfields
            (b* (((evo gval) (env-find-global desc.base env))
                 ((evob fieldvals) (map-get_field desc.fields gval))
-                ((evob val) (concat_bitvectors fieldvals)))
+                ((evob val) (concat_bitvectors fieldvals))
+                (graph-bind context (graph-collection-fields :read desc.base desc.fields gval context)))
              (evo_normal (expr_result val env)))
            :e_getitem ;; anna
            (b* (((evoo (expr_result varr)) (eval_expr env desc.base)))
@@ -1860,6 +1862,7 @@ be updated since expressions can include function calls."
              (evo_normal (expr_result val env)))
            :e_atc ;;anna
            (b* (((evoo (expr_result v)) (eval_expr env desc.expr))
+                ((graph-order) :asldata :normal)
                 ((evoo b) (is_val_of_type v.env v.val desc.type)))
              (if b (evo_normal v) (evo_error "DE_TAF: " desc (list pos))))
            )))
@@ -2077,7 +2080,8 @@ evaluation of @('e_arbitrary') expressions."
          (b* (((evoo v1) (eval_pattern env val (car p))))
            (val-case v1
              :v_bool (if v1.val
-                         (evo_normal v1)
+                         (with-remaining-checks (eval_pattern_list env val (cdr p))
+                           (evo_normal v1))
                        (evtailcall (eval_pattern_list env val (cdr p))))
              :otherwise (evo_error "Bad result type from eval_pattern" v1 (list (pattern->pos_start (car p))))))))
 
@@ -2354,7 +2358,8 @@ pattern for assigning @('<base>.<field>') is:</p>
                                          (evo_error "le_setfields length mismatch" lx (list pos)))
                                         ((evo rbv) (env-find-global lx.base env))
                                         ((evo newval) (bitvec_fields_to_record lx.fields lx.pairs rbv v))
-                                        (newenv (env-assign-global lx.base newval env)))
+                                        (newenv (env-assign-global lx.base newval env))
+                                        (graph-bind context (graph-collection-fields :write lx.base lx.fields v context)))
                                      (evo_normal newenv))
            :le_destructuring (val-case v
                                :v_array (if (eql (len v.arr) (len lx.elts))
@@ -2440,9 +2445,11 @@ global) environment."
               (if olderp
                  (b* (((evoo new-env) (with-graph-composition :asldata (eval_lexpr v.env s.lexpr v.val))))
                    (evo_normal (continuing new-env)))
-               (b* (((evoo target) (prepare_lexpr v.env s.lexpr))
+               (b* ((graph-bind rhs-fragment (graph-context->fragment context))
+                    (graph-bind context (change-graph-context context :fragment (make-execution-fragment)))
+                    ((evoo target) (prepare_lexpr v.env s.lexpr))
                     ((evo new-env) (assign-prepared-lexpr v.env target v.val)))
-                 (with-prepared-write target v.env v.val
+                 (with-prepared-write target v.env new-env v.val
                    (evo_normal (continuing new-env)))))))
            :s_call (b* (((call c) s.call)
                         ((evoo (exprlist_result cres)) (eval_call c.name env c.params c.args pos)))
@@ -2727,7 +2734,9 @@ within this statement will then disappear after the statement is completed."
          (b* ((v (car vals))
               (ty (car types))
               ((evoo first-ok) (is_val_of_type env v ty))
-              ((unless first-ok) (evo_normal nil))
+              ((unless first-ok)
+               (with-remaining-checks (is_val_of_type_tuple env (cdr vals) (cdr types))
+                 (evo_normal nil)))
               ((evoo rest_ok) (is_val_of_type_tuple env (cdr vals) (cdr types)))
               )
            (evo_normal rest_ok))))
@@ -2748,7 +2757,8 @@ within this statement will then disappear after the statement is completed."
              :constraint_exact (b* (((evoo (expr_result c)) (eval_expr env constr.val)))
                                  (val-case c.val
                                    :v_int (if (equal c.val.val i)
-                                              (evo_normal t)
+                                              (with-remaining-checks (check_int_constraints env i (cdr constrs))
+                                                (evo_normal t))
                                             (evtailcall (check_int_constraints env i (cdr constrs))))
                                    :otherwise (evo_error "Constraint_exact evaluated to unexpected type"
                                                          constr (list (expr->pos_start constr.val)))))
@@ -2759,7 +2769,8 @@ within this statement will then disappear after the statement is completed."
                                     (val-case to.val))
                                    ((:v_int :v_int) (if (and (<= from.val.val i)
                                                              (<= i to.val.val))
-                                                        (evo_normal t)
+                                                        (with-remaining-checks (check_int_constraints env i (cdr constrs))
+                                                          (evo_normal t))
                                                       (evtailcall (check_int_constraints env i (cdr constrs)))))
                                    (- (evo_error "Constraint_range evaluated to unexpected type" constr (list (expr->pos_start constr.from))))))
              ))))

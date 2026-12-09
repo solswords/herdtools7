@@ -102,12 +102,7 @@
         :otherwise (cw "UNSUPPORTED exception value~%")))))
 
 (define unit-run ((tenv static_env_global-p) (ast ast-p) (reads true-listp) orac)
-  (b* ((env (make-env :local (empty-local-env) :global (make-global-env :static tenv)))
-       ((mv (evo env) orac) (eval_globals env ast))
-       ((evo main) (find_main tenv))
-       (context (initial-graph-context reads))
-       ((mv result orac context)
-        (with-consumed-return (eval_subprogram-graph env main nil nil :clk *main-initial-clock*)))
+  (b* (((mv result orac context) (eval_main-graph tenv ast (initial-graph-context reads)))
        ((when (eval_result-case result :ev_error))
         (mv result orac))
        ((when (graph-context->memory-reads context))
