@@ -32,10 +32,17 @@ the default suite). Temporary AST files are removed after the run by default. Ad
 to retain the typed AST, ACL2 input and log, Herd raw records, and each tool's
 stderr. The runner prints the new output directory under the working directory.
 Each case has its own numbered subdirectory, including cases that fail. Add a `.asl` file to
-`cases/` to include it in both suite runs. For a simple raw read, put the
-unsigned concrete value in a sibling `.reads` file, as in `memory-read.asl`.
-The ASL memory primitive declarations give ASLRef the signatures. Both graph
-evaluators dispatch these names to their respective memory implementations.
+`cases/` to include it in both suite runs. The runner passes `--primitives memory-primitives.asl` to ASLRef so both
+signatures appear as primitive bodies in the typed AST. Herd supplies the
+same names through its backend. List unsigned concrete read values in a
+sibling `.reads` file in execution order. Stores and untaken reads consume
+no entries. Run `python3 run.py cases/memory-*.asl` for the memory group.
+
+The cases cover all five access widths, zero and maximum 64-bit addresses,
+high-bit payloads, repeated reads around a store, a skipped read, and copying
+a loaded byte to another address. Herd's ToAArch64 conversion accepts
+bitvectors up to 64 bits; the 128-bit store is a separate unsupported case.
+Load comparisons currently expose Herd's additional primitive return slots.
 
 `PASS` means the selected comparison found an isomorphism. `DIFF` reports
 a semantic difference. `ERROR` reports a tool failure or unsupported input.
@@ -63,7 +70,7 @@ visible and fail the comparison.
   local and global accesses, named record fields of these types, nested tuple
   values containing integers, bitvectors or booleans,
   and plain memory primitives with concrete addresses. For
-  the read fixture, a supplied integer binds the fresh Herd read symbol and
+  each read, a supplied integer binds the fresh Herd read symbol and
   its `ToBV` constraint determines the bitvector written to the return slot.
   The runner rejects unsupported constraints and actions. Programs depending
   on symbolic branches or a general constraint solver are outside this suite.
@@ -229,6 +236,18 @@ To check fixture syntax and typing from this directory:
 
 ```sh
 for f in cases/*.asl; do
-    ../../../_build/default/asllib/aslref.exe --no-exec "$f" || exit 1
+    ../../../_build/default/asllib/aslref.exe --no-exec --primitives memory-primitives.asl "$f" || exit 1
 done
 ```
+
+### ASLRef built-in primitives
+
+The `builtin-*.asl` fixtures use the six primitives registered by native
+ASLRef. They assert expected values for signed and unsigned bitvector
+conversion, base-two logarithms and all three rounding directions. Negative
+cases cover a zero-width signed operand and nonpositive logarithm arguments.
+The signed-width error uses a parameterized helper so it reaches execution.
+
+Run `python3 -B -m unittest test_builtins` to check native outcomes and the
+ACL2 rounding results independently of Herd's support for real values.
+Run `python3 run.py cases/builtin-*.asl` to compare execution graphs.

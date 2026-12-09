@@ -1,8 +1,3 @@
-func write_memory{N}(addr: bits(64), data: bits(N))
-begin
-    pass;
-end;
-
 func main() => integer
 begin
     let address = '0000000000000000000000000000000000000000000000000000000000010000';

@@ -260,15 +260,28 @@ def herd_graph(lines, reads):
 
     # Deliberately small constraint language. Reject unknown constraints,
     # even if their symbols do not occur in a displayed action.
-    for record in records:
-        if record[0] != "constraints":
-            continue
-        constraint = json.loads(record[1])
-        m = re.fullmatch(r"(S\d+):=ToBV(\d+)\((S\d+)\)", constraint)
-        if not m or m[3] not in symbols or m[1] in symbols:
-            raise ValueError(f"unsupported Herd constraint: {constraint}")
-        width = int(m[2])
-        symbols[m[1]] = (width, symbols[m[3]] % (1 << width))
+    pending = [line for record in records if record[0] == "constraints"
+               for line in json.loads(record[1]).splitlines()]
+    while pending:
+        deferred = []
+        for line in pending:
+            m = re.fullmatch(r"(S\d+):=(ToBV\d+|ToAArch64)\((S\d+)\)", line)
+            if not m or m[1] in symbols:
+                raise ValueError(f"unsupported Herd constraint: {line}")
+            if m[3] not in symbols:
+                deferred.append(line)
+                continue
+            operand = symbols[m[3]]
+            if m[2] == "ToAArch64" and isinstance(operand, tuple) and operand[0] <= 64:
+                symbols[m[1]] = operand[1]
+            elif m[2].startswith("ToBV") and isinstance(operand, int):
+                width = int(m[2][4:])
+                symbols[m[1]] = (width, operand % (1 << width))
+            else:
+                raise ValueError(f"unsupported Herd conversion: {line}")
+        if deferred == pending:
+            raise ValueError(f"unresolved Herd constraint: {pending[0]}")
+        pending = deferred
 
     def parse_value(value):
         if value in ("TRUE", "FALSE"):
@@ -287,7 +300,10 @@ def herd_graph(lines, reads):
         if fields[0] == "memory":
             i = int(fields[1])
             d, addr, width, value = memory[i]
-            g.add(i, (d, "@memory", 0, addr, (width, parse_value(value))))
+            bits = parse_value(value)
+            if type(bits) is not int or not -(1 << (width - 1)) <= bits < (1 << width):
+                raise ValueError(f"invalid {width}-bit memory value: {bits}")
+            g.add(i, (d, "@memory", 0, addr, (width, bits % (1 << width))))
         elif fields[0] == "node":
             _, i, action = fields
             m = re.fullmatch(r"([RW])0:([\w-]+)\.(\d+)\.([\w-]+)=(.+)", action)
@@ -318,7 +334,8 @@ def lisp_string(path):
 
 def acl_result(args, source, tmp, reads):
     ast = tmp / "ast.lsp"
-    command = [args.aslref, "--print-lisp", "--no-exec", str(source)]
+    command = [args.aslref, "--print-lisp", "--no-exec", "--primitives",
+               str(HERE / "memory-primitives.asl"), str(source)]
     if args.keep_output:
         execute(command, output=ast)
     else:
@@ -329,6 +346,8 @@ def acl_result(args, source, tmp, reads):
 (ld {lisp_string(HERE / "driver.lsp")} :ld-error-action :error)
 (read-ast-file-into-globals {lisp_string(ast)})
 (set-inhibit-output-lst (quote (warning)))
+(acl2::set-fmt-hard-right-margin 1000 state)
+(acl2::set-fmt-soft-right-margin 1000 state)
 (b* ((- (cw "~%UNIT-BEGIN~%"))
      ((mv res orac) (unit-run (@ :static-env) (@ :ast) (quote ({" ".join(map(str, reads))})) orac))
      (- (unit-print-outcome res))

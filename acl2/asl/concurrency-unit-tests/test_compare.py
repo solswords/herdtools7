@@ -1,10 +1,25 @@
 """Regression checks for the comparison itself."""
 import unittest
 
-from run import Graph, Outcome, compare, compare_results, herd_exception_fields, parse_herd_result
+from run import Graph, Outcome, compare, compare_results, herd_graph, herd_exception_fields, parse_herd_result
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_memory_replay_tracks_read_occurrences(self):
+        records = ["memory\t1\t8\tR['0']=S1", "memory\t2\t8\tR['0']=S2",
+                   'constraints\t"S4:=ToAArch64(S3)\\nS3:=ToBV8(S2)"',
+                   "memory\t3\t8\tW['1']=S4"]
+        graph = herd_graph(records, [17, 255])
+        self.assertEqual([node[-1] for node in graph.nodes.values()],
+                         [(8, 17), (8, 255), (8, 255)])
+        for bad in ([17], [17, 255, 1], [17, -1], [17, 256]):
+            with self.subTest(reads=bad), self.assertRaises(ValueError):
+                herd_graph(records, bad)
+
+    def test_memory_replay_rejects_unresolved_conversions(self):
+        with self.assertRaisesRegex(ValueError, "unresolved"):
+            herd_graph(['constraints\t"S1:=ToBV8(S2)\\nS2:=ToAArch64(S1)"'], [])
+
     def test_nested_storage_values(self):
         normal = Outcome("normal")
         acl = (normal, ['ASL-TUPLE 1 R main 0 a [{"fields":[["x",[true,{"bits":[2,1]}]]]}]'])

@@ -1,0 +1,8 @@
+func main() => integer
+begin
+    let src = '0000000000000000000000000000000000000000000000000000000000000000';
+    let dst = '0000000000000000000000000000000000000000000000000000000000000001';
+    let byte = read_memory{8}(src);
+    write_memory{8}(dst, byte);
+    return 0;
+end;
