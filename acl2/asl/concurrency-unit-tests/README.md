@@ -70,13 +70,18 @@ visible and fail the comparison.
 - The supported cases use integer, boolean and bitvector
   local and global accesses, named record fields of these types, nested tuple
   values containing integers, bitvectors or booleans,
-  and plain memory primitives with concrete addresses. For
-  each read, a supplied integer binds the fresh Herd read symbol and
-  its `ToBV` constraint determines the bitvector written to the return slot.
-  A sibling `.replay.json` can supply ACL2 integer oracle words and integer
-  bindings for free Herd symbols. For example, `replay-branch` supplies
-  `{"oracle":[1],"symbols":{"S1":1}}` for a choice in 0..1. Oracle words
-  encode the ACL2 type-specific choice; symbol names come from the raw export.
+  and plain memory primitives with concrete addresses.
+- By default the runner passes `--concrete` to aslgraph. Both interpreters
+  consume the unsigned values from the fixture's `.reads` file in execution
+  order. The comparator checks each concrete Herd read against that stream.
+  For ASL `ARBITRARY`, the `.replay.json` sidecar supplies ACL2 oracle words
+  in `oracle` and the corresponding ASL values in `arbitrary`. These are
+  separate because ACL2's encoding depends on the ASL type.
+  For example, `replay-branch` uses
+  `{"oracle":[1],"arbitrary":[1],"symbols":{"S1":1}}`.
+- Use `--herd-mode symbolic` to exercise Herd's candidate generation and
+  constraint handling. Here each memory read binds a fresh symbol, and the
+  sidecar's `symbols` object binds additional free symbols by their raw Herd names.
   Each candidate gets fresh bindings. Every equation must agree with the
   same valuation, including branch predicates. Supported expressions include
   equality, ternary selection, ToBV and ToAArch64. Unsupported expressions

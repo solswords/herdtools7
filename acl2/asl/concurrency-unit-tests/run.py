@@ -195,8 +195,15 @@ def herd_aggregate(text):
     return value
 
 
-def herd_result(binary, source, output=None):
-    lines = execute([binary, "--raw-records", str(source)], cwd=ROOT, output=output).splitlines()
+def herd_result(binary, source, output=None, *, concrete=False, reads=(), arbitrary=()):
+    command = [binary, "--raw-records"]
+    if concrete:
+        command.append("--concrete")
+        for value in reads:
+            command.extend(["--read", str(value)])
+        for value in arbitrary:
+            command.extend(["--arbitrary", str(value)])
+    lines = execute([*command, str(source)], cwd=ROOT, output=output).splitlines()
     if lines[:1] != ["candidate\t0"]:
         return [parse_herd_result(lines)]
     candidates = []
@@ -209,6 +216,8 @@ def herd_result(binary, source, output=None):
             start = end + 1
     if start != len(lines) or not candidates:
         raise ValueError("incomplete Herd candidates")
+    if concrete and len(candidates) != 1:
+        raise ValueError(f"expected one concrete Herd candidate, got {len(candidates)}")
     return candidates
 
 
@@ -292,7 +301,7 @@ def replay_expression(expr, symbols):
     raise ValueError(f"unsupported Herd conversion or choice: {expr}")
 
 
-def herd_graph(lines, reads, bindings=None):
+def herd_graph(lines, reads, bindings=None, *, concrete=False):
     g = Graph()
     records = [line.split("\t") for line in lines]
     supplied = iter(reads)
@@ -310,12 +319,16 @@ def herd_graph(lines, reads, bindings=None):
         if width not in (8, 16, 32, 64, 128) or len(addr) != 64:
             raise ValueError(f"invalid raw memory size or address: {record}")
         if d == "R":
-            concrete = next(supplied, None)
-            if concrete is None or not 0 <= concrete < (1 << width):
+            expected = next(supplied, None)
+            if expected is None or not 0 <= expected < (1 << width):
                 raise InconsistentCandidate("missing or out-of-range concrete read")
-            if not value.startswith("S") or value in symbols:
+            if concrete:
+                if value.startswith("S") or int(value) != expected:
+                    raise ValueError(f"expected concrete memory read {expected}, got {value}")
+            elif not value.startswith("S") or value in symbols:
                 raise ValueError("expected a fresh symbolic read value")
-            symbols[value] = concrete
+            else:
+                symbols[value] = expected
         memory[int(i)] = (d, int(addr, 2), width, value)
     if next(supplied, None) is not None:
         raise InconsistentCandidate("unused concrete read on Herd side")
@@ -524,7 +537,7 @@ def acl_graph(lines):
     return g
 
 
-def compare_results(acl, herd, reads, body, bindings=None):
+def compare_results(acl, herd, reads, body, bindings=None, *, concrete=False):
     a_result, a_records = acl
     h_result, h_records = herd
     if a_result != h_result:
@@ -532,7 +545,7 @@ def compare_results(acl, herd, reads, body, bindings=None):
     if a_result.kind == "error":
         return None
     a = acl_graph(a_records)
-    h = herd_graph(h_records, reads, bindings)
+    h = herd_graph(h_records, reads, bindings, concrete=concrete)
     return compare(a.body(), h.body()) if body and a_result.kind == "normal" else compare(a, h)
 
 
@@ -548,19 +561,25 @@ def run_case(index, source, args, root):
             reads = memory_reads(source)
             path = source.with_suffix(".replay.json")
             replay = json.loads(path.read_text()) if path.exists() else {}
-            if path.exists() and (not isinstance(replay, dict) or set(replay) != {"oracle", "symbols"}):
-                raise ValueError("expected oracle and symbols in replay file")
+            if not isinstance(replay, dict) or replay.keys() - {"oracle", "symbols", "arbitrary"}:
+                raise ValueError("expected a replay object with oracle, symbols or arbitrary fields")
+            concrete = args.herd_mode == "concrete"
+            arbitrary = replay.get("arbitrary", [])
+            if not isinstance(arbitrary, list) or any(type(v) not in (str, int, bool) for v in arbitrary):
+                raise ValueError("expected a list of scalar Herd arbitrary values")
             bindings = replay.get("symbols", {})
             if not isinstance(bindings, dict) or any(not re.fullmatch(r"S\d+", k) or type(v) is not int
                                                      for k, v in bindings.items()):
                 raise ValueError("expected integer symbol bindings")
             a = acl_result(args, source.resolve(), Path(tmp), reads, replay.get("oracle"))
             h = herd_result(args.aslgraph, source.resolve(),
-                           Path(tmp) / "herd.tsv" if args.keep_output else None)
+                           Path(tmp) / "herd.tsv" if args.keep_output else None,
+                           concrete=concrete, reads=reads, arbitrary=arbitrary)
         differences = []
         for candidate in h:
             try:
-                diff = compare_results(a, candidate, reads, args.body, bindings)
+                diff = compare_results(a, candidate, reads, args.body, None if concrete else bindings,
+                                       concrete=concrete)
             except InconsistentCandidate:
                 continue
             if diff is None:
@@ -584,6 +603,8 @@ def main():
                    help="retain per-case files in a new directory under the current directory")
     p.add_argument("--acl2", default=os.getenv("ACL2", str(ROOT.parent / "acl2/saved_acl2")))
     p.add_argument("--aslref", default=str(ROOT / "_build/default/asllib/aslref.exe"))
+    p.add_argument("--herd-mode", choices=("concrete", "symbolic"), default="concrete",
+                   help="Herd execution mode (default: %(default)s)")
     p.add_argument("--aslgraph", default=str(ROOT / "_build/default/herd/aslgraph.exe"))
     p.add_argument("-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1),
                    help="maximum number of fixtures to run concurrently (default: %(default)s)")
@@ -606,6 +627,7 @@ def main():
             failures += status != "PASS"
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
+    print(f"Failures: {failures}")
     return int(bool(failures))
 
 
