@@ -97,7 +97,7 @@
 
 #|
 (fgl::remove-fgl-rewrite IF-FOR-EVAL_RESULT-SPLIT-OF-EVAL_RESULT-SPLIT)
-(fgl::add-fgl-rewrite  IF-FOR-EVAL_RESULT-SPLIT-OF-EVAL_RESULT-SPLIT-redef)
+(fgl::add-fgl-rewrite IF-FOR-EVAL_RESULT-SPLIT-OF-EVAL_RESULT-SPLIT-redef)
 
 |#
 

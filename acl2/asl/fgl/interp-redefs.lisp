@@ -1192,6 +1192,29 @@ implementations do.</p>"
                        nil)))
   :hints (("Goal" :expand ((eval_binop :shr v1 v2)))))
 
+(fgl::def-fgl-rewrite pow-enumerate-exp
+  (equal (eval_binop :pow v1 v2)
+         (if (and (val-case v1 :v_int)
+                  (val-case v2 :v_int)
+                  (<= 0 (v_int->val v2)))
+             (b* (((v_int v1))
+                  ((v_int v2)))
+               (ev_normal (v_int (expt v1.val v2.val))))
+             (if (and (val-case v1 :v_real)
+                      (val-case v2 :v_int)
+                      (not (and (equal (v_real->val v1) 0)
+                                (< (v_int->val v2) 0))))
+                 (b* (((v_real v1))
+                      ((v_int v2))
+                      (sat-config (fgl::make-fgl-ipasir-config))
+                      (v2.val (enumerate-possible-values sat-config 130 v2.val)))
+                   (ev_normal (v_real (expt v1.val v2.val))))
+                 (ev_error "DE_BO: Unsupported binop"
+                           (list :pow (val-fix v1) (val-fix v2))
+                           nil))))
+  :hints (("Goal" :expand ((eval_binop :pow v1 v2)))))
+
+(fgl::remove-fgl-rewrite pow-enumerate-exp)
 
 (fgl::def-fgl-rewrite part-install-enumerate
   (equal (bitops::part-install val x :width width :low low)
