@@ -3,6 +3,27 @@ Hello world should work:
   $ aslref hello_world.asl
   Hello, world!
 
+Primitive files retain signature and constant declarations while skipping body
+type-checking. Ordinary files still have their bodies checked.
+
+  $ cat > primitive-input.asl <<'EOF'
+  > constant primitive_arg : integer = 42;
+  > func external_func(x: integer) => integer
+  > begin
+  >   return TRUE;
+  > end;
+  > EOF
+  $ cat > primitive-caller.asl <<'EOF'
+  > func main() => integer
+  > begin
+  >   return external_func(primitive_arg);
+  > end;
+  > EOF
+  $ aslref --no-exec --primitives primitive-input.asl primitive-caller.asl
+  $ aslref --no-exec primitive-input.asl primitive-caller.asl > normal.out 2>&1
+  [1]
+  $ grep -q 'ASL Type error' normal.out
+
 Type-checking errors:
 
   $ aslref subtype-satisfaction-array.asl
