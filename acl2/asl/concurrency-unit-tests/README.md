@@ -49,6 +49,28 @@ a semantic difference. `ERROR` reports a tool failure or unsupported input.
 Both DIFF and ERROR give a nonzero exit status. Known differences remain
 visible and fail the comparison.
 
+## Full comparison after adding loop branch events
+
+The full concrete run covered 167 fixtures. It reported 141 passes, 22
+differences, and four errors. All 20 fixtures containing ASL loop statements
+passed, including the error-code comparisons for exhausted limits. Symbolic mode
+reported 140 passes, 23 differences, and four errors. Only `arbitrary-branch`
+changed verdict: the symbolic ternary also contains a read from the unselected
+arm.
+
+| Fixtures | Explanation of the concrete result |
+| --- | --- |
+| `indexed-assignment`, `slice-assignment`, `storage-array-index-once`, `storage-array-nested-indices`, `storage-array-runtime-length`, `storage-collection-field-slice`, `storage-destructure-prepared-index`, `storage-record-array-slice`, `storage-slice-disjoint`, `storage-slice-forms` | Both graphs contain the same events. ACL2 gives the index or slice-bound read a direct data edge to the final write. Herd orders the read through the old-container read and omits the direct edge. In the runtime-length case the difference is at the later assignment to `a[[n - 1]]`. |
+| `collection-fields`, `storage-collection-disjoint` | Both write the correct field-sized values. ACL2 sends the payload to both field writes in parallel. Herd data-orders the second write after the first. |
+| `storage-type-all-bounds` | Both evaluate the operand and all three dynamic bounds. ACL2 makes the operand read a data source for the result write. Herd uses the bound reads as data sources. |
+| `storage-discard-evaluates-rhs` | ACL2 retains the argument read and call effects for the discarded RHS. Herd omits them. |
+| `exception-unmatched-unwinds` | The outer handler receives the same exception. ACL2 loses four events from inside the callee’s unmatched inner try, including the synthetic exception write. Herd retains them. |
+| `builtin-floor-log2` | Both satisfy the value assertions. Herd runs the instrumented ASL library body, while ACL2 implements the operation as a primitive. The extra internal accesses and decisions prevent graph equality. |
+| `storage-array-read-negative`, `storage-array-read-past-end`, `storage-array-write-negative`, `storage-array-write-past-end`, `storage-slice-out-of-range` | ACL2 and native ASLRef raise `DE_BI`. Herd emits a normal raw candidate. For example, the negative array read leaves the invalid operation in a constraint on the result. |
+| `builtin-sint-empty` | ACL2 and native ASLRef raise `DE_DAF` on the zero-width signed conversion. Herd returns zero. |
+| `builtin-rounddown`, `builtin-roundtowardszero`, `builtin-roundup` | The graph backend rejects the real literal before comparison. The independent built-in tests check rounding results. |
+| `memory-write-128` | The 128-bit store leaves an unresolved `ToAArch64` conversion in the graph. The comparator reports an unsupported operand. |
+
 ## What the comparison checks
 
 - Full mode compares every emitted event, including multiplicity. The mapping
@@ -64,7 +86,8 @@ visible and fail the comparison.
 - `--body` compares the two induced graphs after removing accesses to
   `main.return-0`, including incident edges. This is a focused test of the
   remaining events. It still checks callee return slots, local accesses,
-  and branch events. Neither mode checks normal return values separately, fragment
+  and branch events. Branches are matched by event kind and their graph relationships;
+  Herd pretty-prints the guard while ACL2 stores its AST and Boolean value. Neither mode checks normal return values separately, fragment
   output sets or memory-model relations. Each mode checks address-port membership
   with the same bijection used for events and edges.
 - The supported cases use integer, boolean and bitvector
@@ -201,11 +224,9 @@ list containing a tuple. [ASL rules](../../../asllib/doc/asl.spec)
 | `repeat-zero-limit`, `for-limit-exhausted`, `nested-loop-limit-reset` | The first repeat iteration needs budget. A for loop can exhaust its budget before reaching its endpoint. The inner while receives a fresh budget on each outer iteration. Dynamic-error comparisons check only the code. |
 | `nested-loop-return`, `repeat-return-before-test`, `while-guard-throws`, `repeat-body-throws` | Return from an inner loop, return before the first until test, throw on a later while test, and a caught throw from a repeat body. Marker calls and subsequent reads expose which work took place. |
 
-The ACL2 regression book also evaluates both outcomes of a conditional whose
-arms read different locations containing the same value. It checks the exact
-guard-to-read control edge and the selected read as the sole fragment output.
-This assertion runs independently of the differential comparison with Herd's
-branch events. [ACL2 regression book](../concurrent-interp-tests.lisp)
+The ACL2 regression book evaluates both outcomes of a conditional whose arms
+read distinct locations holding the same value. It checks the control edge
+from the guard to the selected read and both events’ contribution to the result. [ACL2 regression book](../concurrent-interp-tests.lisp)
 
 ## Storage and structured operations
 

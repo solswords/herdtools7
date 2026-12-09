@@ -110,8 +110,7 @@ represent sets. A node has the form `(id direction scope identifier value)`.
 For a raw memory access, scope is `:memory`, the identifier is a concrete byte
 address, and the ASL bitvector value retains the access width. An edge has the
 form `(source label target)`. Ordered composition connects each left output to
-every right node and exposes the right outputs. An event-free right operand therefore
-leaves the ordered graph with no outputs. Parallel composition takes the union of the outputs.
+every right node and exposes the right outputs. Program order retains the earlier outputs across an event-free continuation. Parallel composition takes the union of the outputs.
 
 Local scopes have the form `(function-name call-id)`. Direct evaluation outside
 a subprogram uses `:entry`. Calls and events share a monotonically increasing
@@ -141,8 +140,7 @@ value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
   Direct calls retain the sequential singleton-array value for tuple returns.
   The graph context also records the scoped return slots.
   Fragments collected before an interpreter error are diagnostic.
-- Conditional edges implement the specification's `ordered_ctrl`. Herd can
-  insert a branch/commit event or use its backend ternary operation. Raw memory accesses carry data dependencies from actuals and the graph context
+- Conditional graphs follow Herd’s branch and ternary rules described below. Raw memory accesses carry data dependencies from actuals and the graph context
   marks events in the address argument as address ports. Architectural register
   accesses and extended memory primitives remain to be implemented. This book operates before
   `asl.cat` and does not construct reads-from edges.
@@ -208,45 +206,32 @@ tuple-return values and checks the slot accesses and final fragment outputs
 for both development and EAC2 assignments. In the 67-fixture full run, 39
 graphs matched, two dynamic-error codes matched, 18 graphs differed, and
 eight fixtures stopped before comparison. Of the 30 `argument-*` and
-`tuple-*` fixtures, 24 full graphs matched. The remaining six exercise a
-conditional or a throw. Herd's ternary operation gives the condition a data
-edge to the formal in `argument-conditional-fragment`; the ACL2 conditional
-uses control ordering and the selected literal has no outputs. The other five
-report missing branch or synthetic exception events.
+`tuple-*` fixtures, 24 full graphs matched. The six differences in that run exercised conditionals or throws. The current
+conditional rules below retain the guard as a data source when the selected
+arm is a literal.
 
 ### Conditional and loop graphs
 
-`ECond` control-orders the guard before the selected expression. The three
-short-circuit boolean operators use the same rule, with a literal arm for a
-skipped operand. If the selected expression throws, the premise propagates
-its throwing configuration. `SCond` explicitly composes the guard with the
-selected block for continuing, returning, and throwing outcomes.
+A statement conditional records a `:branch` node after a successful guard.
+The node carries the guard expression, its Boolean value, and the current scope.
+Guard outputs supply data edges to the decision. The decision control-orders
+the inputs of the selected arm. Expression conditionals and short-circuit
+operators do the same when an arm requires a call. With two simple arms,
+Herd’s ternary path uses the guard directly. Both the decision (or guard)
+and the selected expression can contribute to the result’s data dependencies.
+A selected direct call supplies its explicit return-slot output.
 
-For a normally completing `for`, start, end, and limit graphs compose in
-parallel and supply data edges to the index declaration and loop graph.
-Each test reads the index, including the terminating test. A successful test
-control-orders the iteration. The step reads the old index and writes the new
-one with a data edge, after the body and before the next test.
+Each evaluated loop test emits a branch event, including the terminating test.
+For `while`, the event records whether to iterate. For `repeat`, it records
+the negated until condition. A return or throw from the first repeat body can
+therefore finish the loop before any decision occurs. For `for`, an index
+read feeds the decision about whether the range is exhausted. The event
+identifies the index, direction and end bound. Continuing iterations read
+and write the index again to perform the step.
 
-For `while` and `repeat`, limit evaluation supplies data edges to the loop.
-A continuing test control-orders its body, and the body precedes the next
-test in program order. The exit test supplies the final outputs. The initial
-`repeat` body runs before any test. A returning or throwing premise propagates
-its own graph where a helper rule short-circuits. The enclosing statement
-still performs any composition explicit in its returning or throwing rule.
-[Dynamic rules](../../asllib/doc/asl.spec) · [Rule macros](../../asllib/doc/ASLFormal.tex)
-
-The certified regression book checks the ASL edges and outputs directly.
-Herd adds branch events and may represent a ternary choice with data edges.
-It can also retain earlier events on an abrupt loop exit. Full graph comparison
-exposes these differences. In `procedure-bare-return`, Herd preserves order
-across a trailing event-free return. ASL ordered composition takes the right
-operand's outputs even when empty. [Graph composition](../../asllib/doc/Semantics.tex)
-
-In the 91-fixture full run, 39 graphs and four dynamic-error codes matched,
-41 comparisons differed, and seven stopped before comparison. For normally
-completing ascending and descending range fixtures, the event inventories
-now agree on the index accesses; Herd also emits a branch event at each test.
+Each decision control-orders the causal inputs of its continuation, including
+inputs to the next test. Program order sequences the body, index step where
+applicable, and next test. A return or throw keeps the prefix already executed.
 
 ### Exception graphs
 
@@ -268,9 +253,8 @@ location. An unmatched try propagates the original location and graph.
 
 A throwing subprogram returns its throwing environment. Call unwinding
 restores the caller's locals and preserves the callee's global updates.
-Short-circuiting expression and subprogram premises propagate the throwing
-graph directly; successful-formal and ordinary operand composition applies
-on normal completion. [ASL dynamic rules](../../asllib/doc/asl.spec) ·
+Formal bindings remain in the graph when a subprogram throws. Ordinary
+expression premises can still short-circuit. [ASL dynamic rules](../../asllib/doc/asl.spec) ·
 [Short-circuit rule macros](../../asllib/doc/ASLFormal.tex)
 
 Of the 19 exception-focused fixtures, 15 full graphs and two dynamic-error
@@ -310,19 +294,14 @@ milestones. [ASL rules](../../asllib/doc/asl.spec) · [Herd ASL backend](../../h
 4. **Global storage and structured operations (implemented).** The concurrent
    entry point `eval_main-graph` evaluates global initializers before entering
    main and threads their event supply and memory inputs through the call.
-   EvalGlobals orders initializer graphs. DeclareGlobal updates storage
-   without emitting a declaration write. An explicit assignment to a global
+   EvalGlobals orders initializer graphs. DeclareGlobal writes the initialized value in global scope. An explicit assignment to a global
    produces a write in the shared global scope.
 
    On the prepared-target path, indices and slice bounds are evaluated once.
    Their outputs data-order the assignment fragment. The replacement value
    and reads of the old container supply the recursive write. Destructuring
    uses the environment from each preceding write. Collection field accesses
-   use individual global names such as `bank.lo`. The checked-in
-   LESetCollectionFields rule attaches the full RHS to each field write,
-   while readback observes the field's stored bits. Herd emits declaration
-   writes and labels collection writes with the individual field values.
-   Direct ACL2 regressions check the specification graphs for these cases.
+   use individual global names such as `bank.lo`. Each write carries the individual field value installed by the storage update.
 5. **Primitive contract and concrete replay.** Raw loads and native value-returning
    primitives now write a callee return slot for normal call consumption. Full
    comparison preserves the raw access direction, width, 64-bit address, value,

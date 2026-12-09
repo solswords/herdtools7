@@ -388,7 +388,7 @@ def herd_graph(lines, reads, bindings=None, *, concrete=False):
             elif shared := re.fullmatch(r"([RW])0:(\w+(?:\.\w+)?)=(.+)", action):
                 g.add(int(i), (shared[1], "@global", 0, shared[2], parse_value(shared[3])))
             elif action.startswith("Branching("):
-                g.add(int(i), ("branch", "", 0, action, None))
+                g.add(int(i), ("branch", "", 0, "Branching", None))
             else:
                 raise ValueError(f"unsupported Herd action: {action}")
         elif fields[0] == "addr-port":
@@ -523,6 +523,8 @@ def acl_graph(lines):
         elif fields[0] == "ASL-BITS":
             _, i, d, fn, scope, name, width, value = fields
             g.add(int(i), (d, fn, int(scope), name, (int(width), int(value))))
+        elif fields[0] == "ASL-BRANCH":
+            g.add(int(fields[1]), ("branch", "", 0, "Branching", None))
         elif fields[0] == "ASL-MEMORY":
             _, i, d, addr, width, value = fields
             g.add(int(i), (d, "@memory", 0, int(addr), (int(width), int(value))))

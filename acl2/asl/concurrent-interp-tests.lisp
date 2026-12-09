@@ -90,7 +90,7 @@
 (assert-event (run-graph-test-memory-call))
 
 ;; The guard for a conditional expression must not capture the left operand
-;; of an enclosing binary expression. A literal branch has no output nodes.
+;; of an enclosing binary expression. A selected literal carries the guard output.
 (local
  (define graph-test-conditional (orac)
    (b* ((pos *dummy-position*)
@@ -107,7 +107,7 @@
               (equal (expr_result->val (ev_normal->res res)) (v_int 8))
               (equal (len g.nodes) 2)
               (not g.edges)
-              (equal g.outputs '(0)))
+              (equal g.outputs '(0 1)))
          orac))))
 (local (define run-graph-test-conditional ()
          (with-local-stobj orac
@@ -180,7 +180,7 @@
               (equal g.nodes (list (list 0 :read :entry "guard" (v_bool take-then))
                                    (list 1 :read :entry (if take-then "left" "right") (v_int 7))))
               (equal g.edges '((0 :aslctrl 1)))
-              (equal g.outputs '(1)))
+              (equal g.outputs '(0 1)))
          orac))))
 
 (local
@@ -191,8 +191,7 @@
 (assert-event (run-graph-test-selected-arm t))
 (assert-event (run-graph-test-selected-arm nil))
 
-;; Check the ASL relations directly. Herd inserts branch events before
-;; comparing the resulting execution under its own backend conventions.
+;; A singleton range tests the index twice, on either side of the step.
 (local
  (define graph-test-for-order (orac)
    (b* ((pos *dummy-position*)
@@ -213,17 +212,21 @@
                            (list 2 :read :entry "budget" (v_int 1))
                            (list 3 :write :entry "i" (v_int 0))
                            (list 4 :read :entry "i" (v_int 0))
-                           (list 5 :write :global "a" (v_int 9))
-                           (list 6 :read :entry "i" (v_int 0))
-                           (list 7 :write :entry "i" (v_int -1))
-                           (list 8 :read :entry "i" (v_int -1))))
+                           (list 5 :branch :entry '(:for "i" :down 0) (v_bool nil))
+                           (list 6 :write :global "a" (v_int 9))
+                           (list 7 :read :entry "i" (v_int 0))
+                           (list 8 :write :entry "i" (v_int -1))
+                           (list 9 :read :entry "i" (v_int -1))
+                           (list 10 :branch :entry '(:for "i" :down 0) (v_bool t))))
               (acl2::set-equiv
                g.edges
-               (append (graph-cross-edges '(0 1 2) :asldata (nthcdr 3 g.nodes))
+               (append (graph-cross-edges '(0 1 2) :asldata (take 2 (nthcdr 3 g.nodes)))
+                       (graph-cross-edges '(0 1 2) :aslpo (nthcdr 5 g.nodes))
                        (graph-cross-edges '(3) :aslpo (nthcdr 4 g.nodes))
-                       (graph-cross-edges '(4) :aslctrl (nthcdr 5 g.nodes))
-                       '((5 :aslpo 6) (5 :aslpo 7) (6 :asldata 7) (7 :aslpo 8))))
-              (equal g.outputs '(8)))
+                       '((4 :asldata 5) (5 :aslctrl 6) (5 :aslctrl 7) (5 :aslpo 8)
+                         (5 :aslctrl 9) (5 :aslpo 10) (6 :aslpo 7) (6 :aslpo 8)
+                         (7 :asldata 8) (8 :aslpo 9) (8 :aslpo 10) (9 :asldata 10))))
+              (equal g.outputs '(10)))
          orac))))
 
 (local
@@ -245,15 +248,21 @@
                      (cons (list 0 :read :entry "budget" (v_int 1))
                            (if whilep
                                (list (list 1 :read :entry "guard" (v_bool t))
-                                     (list 2 :write :entry "guard" (v_bool nil))
-                                     (list 3 :read :entry "guard" (v_bool nil)))
+                                     (list 2 :branch :entry guard (v_bool t))
+                                     (list 3 :write :entry "guard" (v_bool nil))
+                                     (list 4 :read :entry "guard" (v_bool nil))
+                                     (list 5 :branch :entry guard (v_bool nil)))
                              (list (list 1 :write :entry "guard" (v_bool t))
-                                   (list 2 :read :entry "guard" (v_bool t))))))
+                                   (list 2 :read :entry "guard" (v_bool t))
+                                   (list 3 :branch :entry guard (v_bool nil))))))
               (acl2::set-equiv g.edges
-                               (append (graph-cross-edges '(0) :asldata (cdr g.nodes))
-                                       (if whilep '((1 :aslctrl 2) (2 :aslpo 3))
-                                         '((1 :aslpo 2)))))
-              (equal g.outputs (if whilep '(3) '(2))))
+                               (if whilep
+                                   '((0 :asldata 1) (0 :aslpo 2) (0 :aslpo 3) (0 :aslpo 4)
+                                     (0 :aslpo 5) (1 :asldata 2) (2 :aslctrl 3) (2 :aslctrl 4)
+                                     (2 :aslpo 5) (3 :aslpo 4) (3 :aslpo 5) (4 :asldata 5))
+                                 '((0 :asldata 1) (0 :asldata 2) (0 :aslpo 3)
+                                   (1 :aslpo 2) (1 :aslpo 3) (2 :asldata 3))))
+              (equal g.outputs (if whilep '(5) '(3))))
          orac))))
 
 (local
@@ -268,8 +277,8 @@
 
 (assert-event (run-graph-test-loops))
 
-;; SCond has an explicit returning conclusion. EvalLoop propagates a body
-;; return directly, whereas SRepeat explicitly orders the limit before it.
+;; A return preserves decisions already made. A first-body repeat return
+;; reaches no guard.
 (local
  (define graph-test-control-return ((kind symbolp) orac)
    (b* ((pos *dummy-position*)
@@ -285,19 +294,28 @@
         (context (initial-graph-context nil))
         ((mv res orac context) (eval_stmt-graph env statement :clk 5))
         ((execution-fragment g) (graph-context->fragment context))
-        (read-id (if (eq kind :while) 2 1))
+        (read-id (case kind (:repeat 1) (:while 3) (otherwise 2)))
         (write-id (+ 1 read-id)))
      (mv (and (eval_result-case res :ev_normal)
               (control_flow_state-case (ev_normal->res res) :returning)
               (equal g.nodes
-                     (list (if (eq kind :if) (list 0 :read :entry "go" (v_bool t))
-                             (list 0 :read :entry "budget" (v_int 1)))
-                           (list read-id :read :global "a" (v_int 7))
-                           (list write-id :write :entry "return-0" (v_int 7))))
+                     (append (case kind
+                               (:if (list (list 0 :read :entry "go" (v_bool t))
+                                          (list 1 :branch :entry guard (v_bool t))))
+                               (:while (list (list 0 :read :entry "budget" (v_int 1))
+                                             (list 1 :read :entry "go" (v_bool t))
+                                             (list 2 :branch :entry guard (v_bool t))))
+                               (otherwise (list (list 0 :read :entry "budget" (v_int 1)))))
+                             (list (list read-id :read :global "a" (v_int 7))
+                                   (list write-id :write :entry "return-0" (v_int 7)))))
               (acl2::set-equiv g.edges
-                               (list (list read-id :asldata write-id)
-                                     (list 0 (if (eq kind :if) :aslctrl :asldata) read-id)
-                                     (list 0 (if (eq kind :if) :aslctrl :asldata) write-id)))
+                               (cons (list read-id :asldata write-id)
+                                     (case kind
+                                       (:if '((0 :asldata 1) (1 :aslctrl 2) (1 :aslpo 3)))
+                                       (:while '((0 :asldata 1) (0 :aslpo 2) (0 :aslpo 3)
+                                                 (0 :aslpo 4) (1 :asldata 2) (2 :aslctrl 3)
+                                                 (2 :aslpo 4)))
+                                       (otherwise '((0 :asldata 1) (0 :aslpo 2))))))
               (equal g.outputs (list write-id)))
          orac))))
 
@@ -310,8 +328,7 @@
 (assert-event (run-graph-test-control-return :while))
 (assert-event (run-graph-test-control-return :repeat))
 
-;; Each boolean connective expands to ECond. A skipped operand is a
-;; literal arm with no outputs. A selected operand supplies the only output.
+;; Simple boolean choices carry the guard and any selected operand outputs.
 (local
  (define graph-test-boolean-choice ((op binop-p) (lhs booleanp) orac)
    (b* ((pos *dummy-position*)
@@ -328,7 +345,7 @@
               (equal g.nodes (cons (list 0 :read :entry "lhs" (v_bool lhs))
                                    (and taken (list (list 1 :read :entry "rhs" (v_bool nil))))))
               (equal g.edges (and taken '((0 :aslctrl 1))))
-              (equal g.outputs (and taken '(1))))
+              (equal g.outputs (if taken '(0 1) '(0))))
          orac))))
 
 (local
@@ -360,17 +377,24 @@
      (mv (and (eval_result-case res :ev_normal)
               (equal g.nodes
                      (list (list 0 :read :entry "n" (v_int 2))
-                           (list 1 :read :entry "n" (v_int 2))
-                           (list 2 :write :entry "n" (v_int 1))
-                           (list 3 :read :entry "n" (v_int 1))
+                           (list 1 :branch :entry test (v_bool t))
+                           (list 2 :read :entry "n" (v_int 2))
+                           (list 3 :write :entry "n" (v_int 1))
                            (list 4 :read :entry "n" (v_int 1))
-                           (list 5 :write :entry "n" (v_int 0))
-                           (list 6 :read :entry "n" (v_int 0))))
+                           (list 5 :branch :entry test (v_bool t))
+                           (list 6 :read :entry "n" (v_int 1))
+                           (list 7 :write :entry "n" (v_int 0))
+                           (list 8 :read :entry "n" (v_int 0))
+                           (list 9 :branch :entry test (v_bool nil))))
               (acl2::set-equiv g.edges
-                               '((0 :aslctrl 1) (0 :aslctrl 2) (1 :asldata 2)
-                                 (2 :aslpo 3) (2 :aslpo 4) (2 :aslpo 5) (2 :aslpo 6)
-                                 (3 :aslctrl 4) (3 :aslctrl 5) (4 :asldata 5) (5 :aslpo 6)))
-              (equal g.outputs '(6)))
+                               (append '((0 :asldata 1) (1 :aslctrl 2) (1 :aslpo 3)
+                                         (1 :aslctrl 4) (2 :asldata 3) (4 :asldata 5)
+                                         (5 :aslctrl 6) (5 :aslpo 7) (5 :aslctrl 8)
+                                         (5 :aslpo 9) (6 :asldata 7) (7 :aslpo 8)
+                                         (7 :aslpo 9) (8 :asldata 9))
+                                       (graph-cross-edges '(1) :aslpo (nthcdr 5 g.nodes))
+                                       (graph-cross-edges '(3) :aslpo (nthcdr 4 g.nodes))))
+              (equal g.outputs '(9)))
          orac))))
 
 (local
@@ -381,7 +405,7 @@
 (assert-event (run-graph-test-two-iterations))
 
 ;; The final index test is observable even on an empty range. If the first
-;; body returns instead, EvalForLoop propagates its configuration directly.
+;; body returns instead, the initial decision remains and there is no step.
 (local
  (define graph-test-for-exit ((empty booleanp) orac)
    (b* ((pos *dummy-position*)
@@ -394,13 +418,18 @@
         ((execution-fragment g) (graph-context->fragment context)))
      (mv (and (eval_result-case res :ev_normal)
               (equal (control_flow_state-case (ev_normal->res res) :continuing) empty)
-              (equal g.nodes (if empty
-                                 (list (list 0 :write :entry "i" (v_int 1))
-                                       (list 1 :read :entry "i" (v_int 1)))
-                               (list (list 2 :read :entry "i" (v_int 1))
-                                     (list 3 :write :entry "return-0" (v_int 1)))))
-              (equal g.edges (if empty '((0 :aslpo 1)) '((2 :asldata 3))))
-              (equal g.outputs (if empty '(1) '(3))))
+              (equal g.nodes
+                     (append (list (list 0 :write :entry "i" (v_int 1))
+                                   (list 1 :read :entry "i" (v_int 1))
+                                   (list 2 :branch :entry (list :for "i" :up (if empty 0 1)) (v_bool empty)))
+                             (and (not empty)
+                                  (list (list 3 :read :entry "i" (v_int 1))
+                                        (list 4 :write :entry "return-0" (v_int 1))))))
+              (acl2::set-equiv g.edges
+                               (append (graph-cross-edges '(0) :aslpo (cdr g.nodes))
+                                       '((1 :asldata 2))
+                                       (and (not empty) '((2 :aslctrl 3) (2 :aslpo 4) (3 :asldata 4)))))
+              (equal g.outputs (if empty '(2) '(4))))
          orac))))
 
 (local
@@ -415,7 +444,7 @@
  (b* ((left (make-execution-fragment :nodes (list (graph-node 0 :read :entry "x" (v_int 1)))
                                      :outputs '(0)))
       ((execution-fragment g) (compose-fragments left :aslpo (make-execution-fragment))))
-   (and (equal g.nodes (execution-fragment->nodes left)) (not g.edges) (not g.outputs))))
+   (and (equal g.nodes (execution-fragment->nodes left)) (not g.edges) (equal g.outputs (list 0)))))
 
 ;; Check handler dispatch and cleanup even while full-graph comparison can
 ;; stop at a missing synthetic event. An unmatched catcher propagates the
@@ -495,8 +524,7 @@
 
 ;; The throwing configuration of a call propagates through its containing
 ;; binary expression. The callee's throw keeps its read and fresh write.
-;; The normal-result composition rules for actuals, formals and operands
-;; do not contribute their edges or outputs on this path.
+;; A throwing callee retains its actual and formal binding.
 (local
  (define graph-test-throwing-operand (orac)
    (b* ((pos *dummy-position*)
@@ -524,9 +552,11 @@
               (equal (ev_throwing->throwdata res) (throwdata payload "Signal"))
               (equal (graph-context->scope context) :entry)
               (equal (graph-context->exception-slot context) 5)
-              (equal g.nodes (list (list 4 :read '("fail" 2) "x" payload)
+              (equal g.nodes (list (list 1 :read :entry "arg" payload)
+                                   (list 3 :write '("fail" 2) "x" payload)
+                                   (list 4 :read '("fail" 2) "x" payload)
                                    (list 5 :write :exception 5 payload)))
-              (equal g.edges '((4 :asldata 5)))
+              (acl2::set-equiv g.edges '((1 :asldata 3) (3 :aslpo 4) (3 :aslpo 5) (4 :asldata 5)))
               (equal g.outputs '(5)))
          orac))))
 
@@ -579,9 +609,11 @@
         ((execution-fragment g) (graph-context->fragment context)))
      (mv (and (equal result sequential)
               (equal g.nodes (list (graph-node 0 :read :global "a" (v_int 7))
-                                   (graph-node 1 :read :global "b" (v_int 7))))
-              (equal g.edges '((0 :aslpo 1)))
-              (equal g.outputs '(1)))
+                                   (graph-node 1 :write :global "b" (v_int 7))
+                                   (graph-node 2 :read :global "b" (v_int 7))
+                                   (graph-node 3 :write :global "c" (v_int 7))))
+              (acl2::set-equiv g.edges '((0 :asldata 1) (1 :aslpo 2) (1 :aslpo 3) (2 :asldata 3)))
+              (equal g.outputs '(3)))
          orac))))
 
 (local (define run-graph-test-global-initializers ()
@@ -613,8 +645,8 @@
         ((execution-fragment reads) (graph-context->fragment context)))
      (mv (and (equal sequential result)
               (equal writes.nodes (list (graph-node 0 :read :global "payload" value)
-                                        (graph-node 1 :write :global "bank.hi" value)
-                                        (graph-node 2 :write :global "bank.lo" value)))
+                                        (graph-node 1 :write :global "bank.hi" (v_bitvector 2 2))
+                                        (graph-node 2 :write :global "bank.lo" (v_bitvector 1 1))))
               (equal writes.edges '((0 :asldata 1) (0 :asldata 2)))
               (equal writes.outputs '(1 2))
               (eval_result-case read :ev_normal)

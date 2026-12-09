@@ -8,7 +8,7 @@
 (include-book "centaur/fty/baselists" :dir :system)
 (include-book "std/typed-lists/nat-listp" :dir :system)
 (include-book "std/strings/decimal" :dir :system)
-(defenum graph-direction-p (:read :write)
+(defenum graph-direction-p (:read :write :branch)
   :short "Whether an access observes or writes the value recorded in a graph node.")
 
 (defenum graph-label-p (:aslpo :asldata :aslctrl)
@@ -27,7 +27,7 @@ data dependence, or control dependence.")
    (scope "Local accesses use the active call scope, or @(':entry') outside a call.
            Global, raw memory and synthetic exception accesses use @(':global'), @(':memory')
            and @(':exception'), respectively.")
-   (identifier "Storage name, including a synthetic name such as @('return-0'),
+   (identifier "Guard expression for a branch. Storage name, including a synthetic name such as @('return-0'),
                 the concrete byte address for a raw memory access, or the fresh numeric location of an exception.")
    (value val "ASL value read or written. A memory access carries a bitvector of the access width."))
   :layout :list
@@ -51,7 +51,7 @@ data dependence, or control dependence.")
    (edges graph-edges "Edges internal to the computation, including those added during composition.")
    (outputs acl2::nat-listp "Event IDs used as sources when this fragment is the left operand
 of an ordered composition. A computation can have events and still have no outputs, as when
-a conditional evaluates its guard and selects a literal."))
+an ordered data composition ends in an event-free computation."))
   :short "Graph produced by evaluating an ASL subcomputation."
   :long "<p>An empty fragment has empty nodes, edges, and outputs. Parallel composition
 combines both output sets. Ordered composition connects the left outputs to the right nodes
@@ -131,7 +131,9 @@ described below.</p>")
     (make-execution-fragment
      :nodes (append l.nodes r.nodes)
      :edges (append l.edges r.edges (and label (graph-cross-edges l.outputs label r.nodes)))
-     :outputs (if label r.outputs (append l.outputs r.outputs)))))
+     :outputs (cond ((not label) (append l.outputs r.outputs))
+                    ((and (eq label :aslpo) (not r.nodes)) l.outputs)
+                    (t r.outputs)))))
 
 (define initial-graph-context ((memory-reads true-listp))
   :returns (context graph-context-p)
@@ -216,9 +218,9 @@ described below.</p>")
   :guard-hints (("Goal" :in-theory (enable identifier-p)))
   (b* (((when (atom fields)) (graph-context-fix context))
        (field (identifier-fix (car fields)))
-       (lookup (and (eq dir :read) (get_field field operand)))
-       ((when (and lookup (not (eval_result-case lookup :ev_normal)))) (graph-context-fix context))
-       (value (if lookup (ev_normal->res lookup) operand))
+       (lookup (get_field field operand))
+       ((when (not (eval_result-case lookup :ev_normal))) (graph-context-fix context))
+       (value (ev_normal->res lookup))
        (prior (graph-context->fragment context))
        (context (change-graph-context context :fragment (make-execution-fragment)))
        (context (graph-access dir :global (str::cat base "." field) value context))
@@ -230,7 +232,7 @@ described below.</p>")
                                 (fields identifierlist-p) (operand val-p) (context graph-context-p))
   :short "Compose parallel field accesses with the incoming fragment."
   :long "<p>Reads select individual values from the stored record. LESetCollectionFields
-labels each write with the assignment operand and splits the bits in the environment.</p>"
+labels each write with its field value from the updated record.</p>"
   :returns (new-context graph-context-p)
   (b* ((prior (graph-context->fragment context))
        (context (change-graph-context context :fragment (make-execution-fragment)))
@@ -292,7 +294,10 @@ labels each write with the assignment operand and splits the bits in the environ
                                            :local :global)
                                 desc.name rhs context)
         :prle_setcollectionfields
-        (graph-collection-fields :write desc.base desc.fields rhs context)
+        (let ((record (env-find-global desc.base updated)))
+          (eval_result-case record
+            :ev_normal (graph-collection-fields :write desc.base desc.fields record.res context)
+            :otherwise (graph-context-fix context)))
         :prle_destructuring
         (b* (((unless (val-case rhs :v_array)) (graph-context-fix context))
              (prior (graph-context->fragment context))
@@ -342,6 +347,103 @@ labels each write with the assignment operand and splits the bits in the environ
         ((mv result orac context) ,body))
      (mv result orac (change-graph-context
                  context :fragment (compose-fragments prior ,label (graph-context->fragment context))))))
+
+(defines graph-simple-expr
+  (define graph-simple-expr ((x expr-p))
+    :measure (expr-count x)
+    (let ((d (expr->desc x)))
+      (expr_desc-case d
+        :e_call nil
+        :e_atc (graph-simple-expr d.expr)
+        :e_binop (and (graph-simple-expr d.arg1) (graph-simple-expr d.arg2))
+        :e_unop (graph-simple-expr d.arg)
+        :e_cond (and (graph-simple-expr d.test) (graph-simple-expr d.then) (graph-simple-expr d.else))
+        :e_getarray (and (graph-simple-expr d.base) (graph-simple-expr d.index))
+        :e_getfield (graph-simple-expr d.base)
+        :e_getfields (graph-simple-expr d.base)
+        :e_getitem (graph-simple-expr d.base)
+        :e_pattern (graph-simple-expr d.expr)
+        :e_array (and (graph-simple-expr d.length) (graph-simple-expr d.value))
+        :e_record (graph-simple-fields d.fields)
+        :e_tuple (graph-simple-exprs d.exprs)
+        :e_slice (and (graph-simple-expr d.expr) (graph-simple-slices d.slices))
+        :otherwise t)))
+  (define graph-simple-fields ((x named_exprlist-p))
+    :measure (named_exprlist-count x)
+    (or (atom x) (and (graph-simple-expr (named_expr->expr (car x))) (graph-simple-fields (cdr x)))))
+  (define graph-simple-exprs ((x exprlist-p))
+    :measure (exprlist-count x)
+    (or (atom x) (and (graph-simple-expr (car x)) (graph-simple-exprs (cdr x)))))
+  (define graph-simple-slices ((x slicelist-p))
+    :measure (slicelist-count x)
+    (or (atom x)
+        (and (let ((s (car x)))
+               (slice-case s
+                 :slice_single (graph-simple-expr s.index)
+                 :slice_range (and (graph-simple-expr s.start) (graph-simple-expr s.end))
+                 :slice_length (and (graph-simple-expr s.start) (graph-simple-expr s.length))
+                 :slice_star (and (graph-simple-expr s.factor) (graph-simple-expr s.length))))
+             (graph-simple-slices (cdr x))))))
+
+(define graph-causal-targets ((edges graph-edges-p))
+  :returns (ids acl2::nat-listp)
+  (if (atom edges) nil
+    (b* (((graph-edge e) (car edges))
+         (rest (graph-causal-targets (cdr edges))))
+      (if (eq e.label :aslpo) rest (cons e.target rest)))))
+
+(define graph-input-edges ((label graph-label-p) (sources acl2::nat-listp) (nodes graph-nodes-p)
+                            (targets acl2::nat-listp))
+  :returns (edges graph-edges-p)
+  (if (atom nodes) nil
+    (append (graph-cross-edges sources
+                               (if (member (graph-node->id (car nodes)) targets) :aslpo label)
+                               (list (car nodes)))
+            (graph-input-edges label sources (cdr nodes) targets))))
+
+(defmacro with-loop-inputs (body)
+  `(b* ((inputs (graph-context->fragment context))
+        (context (change-graph-context context :fragment (make-execution-fragment)))
+        ((mv result orac context) ,body)
+        ((execution-fragment loop-fragment) (graph-context->fragment context))
+        (combined (compose-fragments inputs nil loop-fragment))
+        (edges (graph-input-edges :asldata (execution-fragment->outputs inputs)
+                                  loop-fragment.nodes (graph-causal-targets loop-fragment.edges))))
+     (mv result orac
+         (change-graph-context context :fragment
+           (change-execution-fragment combined :outputs loop-fragment.outputs
+             :edges (append (execution-fragment->edges combined) edges))))))
+
+(defmacro with-choice-graph (simple test value arm-output-p body)
+  `(b* ((simplep ,simple)
+        (guard (graph-context->fragment context))
+        (id (nfix (graph-context->next-id context)))
+        (context (if simplep context
+                   (change-graph-context context :next-id (+ 1 id)
+                     :fragment (compose-fragments guard :asldata
+                                 (make-execution-fragment
+                                  :nodes (list (graph-node id :branch (graph-context->scope context) ,test ,value))
+                                  :outputs (list id))))))
+        (decision (graph-context->fragment context))
+        (context (change-graph-context context :fragment (make-execution-fragment)))
+        ((mv result orac context) ,body)
+        ((execution-fragment arm) (graph-context->fragment context))
+        (combined (compose-fragments decision nil arm))
+        (edges (graph-input-edges :aslctrl (execution-fragment->outputs decision) arm.nodes
+                                   (graph-causal-targets arm.edges))))
+     (mv result orac (change-graph-context context :fragment
+                       (change-execution-fragment combined
+                         :outputs (if (and ,arm-output-p arm.nodes) arm.outputs
+                                    (execution-fragment->outputs combined))
+                         :edges
+                         (append (execution-fragment->edges combined) edges))))))
+
+(defmacro with-conversion-graph (body)
+  `(b* ((operand (graph-context->fragment context))
+        ((mv result orac context) (with-graph-composition :asldata ,body)))
+     (mv result orac (change-graph-context context :fragment
+                       (change-execution-fragment (graph-context->fragment context)
+                         :outputs (execution-fragment->outputs operand))))))
 
 (defmacro with-rule-composition (label outcome body)
   ;; A short-circuit premise returns its configuration directly. Only the
@@ -488,7 +590,7 @@ labels each write with the assignment operand and splits the bits in the environ
 (defmacro with-formal-graphs (names values pnames params body)
   `(b* ((context (bind-formal-graphs ,names ,values call-arguments context))
         (context (bind-formal-graphs ,pnames ,params call-parameters context)))
-     (with-rule-composition :aslpo :normal ,body)))
+     (with-graph-composition :aslpo ,body)))
 
 (defmacro with-graph-call (name body)
   `(b* ((caller (graph-context->scope context))
@@ -717,7 +819,7 @@ labels each write with the assignment operand and splits the bits in the environ
                             &key (orac 'orac))
   :short "Evaluate global initializers in declaration order, threading the graph into main."
   :long "<p>EvalGlobals orders each initializer after its predecessors. DeclareGlobal
-updates the environment without adding an identifier access to the graph.</p>"
+records a write of the initialized value.</p>"
   :measure (len decls)
   :returns (mv (res env_eval_result-p) new-orac (new-context graph-context-p))
   (b* (((when (atom decls)) (mv (ev_normal (env-fix env)) orac (graph-context-fix context)))
@@ -729,7 +831,11 @@ updates the environment without adding an identifier access to the graph.</p>"
         (mv (ev_error "TypeInferenceNeeded" decl nil) orac (graph-context-fix context)))
        ((mv result orac context)
         (with-graph-composition :aslpo
-          (eval_expr-graph env d.initial_value :clk *eval_global-initial-clock*)))
+          (b* (((mv result orac context) (eval_expr-graph env d.initial_value :clk *eval_global-initial-clock*))
+               (context (if (eval_result-case result :ev_normal)
+                            (graph-access :write :global d.name (expr_result->val (ev_normal->res result)) context)
+                          context)))
+            (mv result orac context))))
        ((unless (eval_result-case result :ev_normal))
         (mv (eval_result-nonnormal-fix result) orac context))
        ((expr_result iv) (ev_normal->res result)))

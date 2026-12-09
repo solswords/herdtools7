@@ -1365,7 +1365,7 @@ return an error."
                               with-tuple-return with-call-result with-formal-graphs
                               with-exception-handler with-handler-scope graph-throw-env with-remaining-checks
                               with-primitive-actuals with-empty-parts
-                              with-graph-access with-rule-composition with-graph-composition
+                              with-loop-inputs with-choice-graph with-conversion-graph with-graph-access with-rule-composition with-graph-composition
                               with-graph-memory with-consumed-return with-scalar-return with-prepared-write))
          (erase-graph-annotations (car (last x))))
         (t (cons (erase-graph-annotations (car x))
@@ -1734,19 +1734,19 @@ be updated since expressions can include function calls."
              (:band (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                       (val-case v1.val
                         :v_bool (if v1.val.val
-                                    (b* (((evoo (expr_result v2)) (with-rule-composition :aslctrl :normal (eval_expr v1.env desc.arg2)))
+                                    (b* (((evoo (expr_result v2)) (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val (expr_desc-case (expr->desc desc.arg2) :e_call) (eval_expr v1.env desc.arg2)))
                                          ((evob val) (eval_binop desc.op v1.val v2.val)))
                                       (evo_normal (expr_result val v2.env)))
-                                  (with-graph-composition :aslctrl
+                                  (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val nil
                                     (evo_normal (expr_result (v_bool nil) v1.env))))
                         :otherwise (evo_error "DE_BO: First argument of && evaluated to non-boolean"
                                               desc (list pos)))))
              (:bor (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                      (val-case v1.val
                        :v_bool (if v1.val.val
-                                   (with-graph-composition :aslctrl
+                                   (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val nil
                                     (evo_normal (expr_result (v_bool t) v1.env)))
-                                 (b* (((evoo (expr_result v2)) (with-rule-composition :aslctrl :normal (eval_expr v1.env desc.arg2)))
+                                 (b* (((evoo (expr_result v2)) (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val (expr_desc-case (expr->desc desc.arg2) :e_call) (eval_expr v1.env desc.arg2)))
                                       ((evob val) (eval_binop desc.op v1.val v2.val)))
                                    (evo_normal (expr_result val v2.env))))
                        :otherwise (evo_error "DE_BO: First argument of || evaluated to non-boolean"
@@ -1754,10 +1754,10 @@ be updated since expressions can include function calls."
              (:impl (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                       (val-case v1.val
                         :v_bool (if v1.val.val
-                                    (b* (((evoo (expr_result v2)) (with-rule-composition :aslctrl :normal (eval_expr v1.env desc.arg2)))
+                                    (b* (((evoo (expr_result v2)) (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val (expr_desc-case (expr->desc desc.arg2) :e_call) (eval_expr v1.env desc.arg2)))
                                          ((evob val) (eval_binop desc.op v1.val v2.val)))
                                       (evo_normal (expr_result val v2.env)))
-                                  (with-graph-composition :aslctrl
+                                  (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val nil
                                     (evo_normal (expr_result (v_bool t) v1.env))))
                         :otherwise (evo_error "DE_BO: First argument of ==> evaluated to non-boolean"
                                               desc (list pos)))))
@@ -1800,7 +1800,7 @@ be updated since expressions can include function calls."
                 ((evo choice) (val-case test.val
                                 :v_bool (ev_normal (if test.val.val desc.then desc.else))
                                 :otherwise (ev_error "bad test in e_cond" test.val (list pos)))))
-             (evtailcall (with-rule-composition :aslctrl :normal (eval_expr test.env choice))))
+             (evtailcall (with-choice-graph (and (graph-simple-expr desc.then) (graph-simple-expr desc.else)) desc.test test.val (expr_desc-case (expr->desc choice) :e_call) (eval_expr test.env choice))))
            :e_getarray ;; sol
            (b* (((evoo (expr_result arr)) (eval_expr env desc.base))
                 ((evoo (expr_result idx)) (eval_expr arr.env desc.index))
@@ -1862,8 +1862,7 @@ be updated since expressions can include function calls."
              (evo_normal (expr_result val env)))
            :e_atc ;;anna
            (b* (((evoo (expr_result v)) (eval_expr env desc.expr))
-                ((graph-order) :asldata :normal)
-                ((evoo b) (is_val_of_type v.env v.val desc.type)))
+                ((evoo b) (with-conversion-graph (is_val_of_type v.env v.val desc.type))))
              (if b (evo_normal v) (evo_error "DE_TAF: " desc (list pos))))
            )))
 
@@ -2359,7 +2358,7 @@ pattern for assigning @('<base>.<field>') is:</p>
                                         ((evo rbv) (env-find-global lx.base env))
                                         ((evo newval) (bitvec_fields_to_record lx.fields lx.pairs rbv v))
                                         (newenv (env-assign-global lx.base newval env))
-                                        (graph-bind context (graph-collection-fields :write lx.base lx.fields v context)))
+                                        (graph-bind context (graph-collection-fields :write lx.base lx.fields newval context)))
                                      (evo_normal newenv))
            :le_destructuring (val-case v
                                :v_array (if (eql (len v.arr) (len lx.elts))
@@ -2483,7 +2482,7 @@ global) environment."
                                          :otherwise (ev_error "Non-boolean test result in s_cond"
                                                               s.test (list pos))))
                         (next (if testval s.then s.else)))
-                     (evtailcall (with-graph-composition :aslctrl (eval_block test.env next))))
+                     (evtailcall (with-choice-graph nil s.test test.val t (eval_block test.env next))))
            :s_assert (b* (((evoo (expr_result assert)) (eval_expr env s.expr)))
                        (val-case assert.val
                          :v_bool (if assert.val.val
@@ -2499,22 +2498,24 @@ global) environment."
                        ;; Type constraints ensure that start and end are integers,
                        ;; will do this here so we don't have to wrap them in values
                        ((evob startv) (v_to_int startr.val))
-                       ((evob endv)   (v_to_int endr.val))
-                       ((graph-order) :asldata :continuing)
-                       (graph-bind context (graph-access :write :local s.index_name startr.val context))
+                       ((evob endv)   (v_to_int endr.val)))
+                (with-loop-inputs
+                  (b* ((graph-bind context (graph-access :write :local s.index_name startr.val context))
                        ((evs env2)
-                        (with-rule-composition :aslpo :continuing
+                        (with-graph-composition :aslpo
                           (eval_for env s.index_name limit startv s.dir endv s.body)))
                        (env3 (pop_scope env2)))
-                    (evo_normal (continuing env3)))
+                    (evo_normal (continuing env3)))))
 
            :s_while (b* (((evoo limit) (eval_limit env s.limit)))
-                      (evtailcall (with-graph-composition :asldata (eval_loop env t limit s.test s.body))))
-           :s_repeat (b* (((evoo limit) (eval_limit env s.limit))
-                          ((graph-order) :asldata)
-                          ((evob limit2) (tick_loop_limit limit))
-                          ((evs env1) (eval_block env s.body)))
-                       (evtailcall (with-graph-composition :aslpo (eval_loop env1 nil limit2 s.test s.body))))
+                      (evtailcall (with-loop-inputs (eval_loop env t limit s.test s.body))))
+           :s_repeat
+           (b* (((evoo limit) (eval_limit env s.limit)))
+             (with-loop-inputs
+               (b* (((evob limit2) (tick_loop_limit limit))
+                    ((evs env1) (eval_block env s.body)))
+                 (evtailcall (with-graph-composition :aslpo
+                               (eval_loop env1 nil limit2 s.test s.body))))))
            :s_throw (b* (((unless s.ty)
                           (evo_error "Throw with untyped exception" s (list pos)))
                          ((evoo (expr_result ex)) (eval_expr env s.val))
@@ -2661,15 +2662,16 @@ beginning (except for the cases of returns and exceptions/errors)."
                               (+ 1 (for_loop-measure v_start v_end dir)))
        :returns (mv (res stmt_eval_result-p) new-orac)
        (b* ((graph-bind context (graph-access :read :local index_name (v_int v_start) context))
-            ((when (for_loop-test v_start v_end dir))
-             (evo_normal (continuing env)))
-            ((evo limit1) (tick_loop_limit limit))
-            ((graph-order) :aslctrl :continuing)
-            ((evs env1) (eval_block env body))
-            ((mv v_step env2) (eval_for_step env1 index_name v_start dir))
-            (graph-bind context (graph-for-step index_name v_start v_step context)))
-         (evtailcall (with-rule-composition :aslpo :continuing
-                       (eval_for env2 index_name limit1 v_step dir v_end body)))))
+            (done (for_loop-test v_start v_end dir)))
+         (with-choice-graph nil (list :for index_name dir v_end) (v_bool done) t
+           (b* (((when done) (evo_normal (continuing env)))
+                ((evo limit1) (tick_loop_limit limit))
+                ((evs env1) (eval_block env body))
+                ((mv v_step env2) (eval_for_step env1 index_name v_start dir))
+                (graph-bind context (graph-for-step index_name v_start v_step context)))
+             (evtailcall (with-graph-composition :aslpo
+                           (eval_for env2 index_name limit1 v_step dir v_end body)))))))
+
 
      (define eval_loop ((env env-p)
                         (is_while booleanp)
@@ -2689,14 +2691,16 @@ the body and then call the loop again."
        (b* (((evoo (expr_result cres)) (eval_expr env e_cond))
             (pos (expr->pos_start e_cond))
             ((evob cbool) (v_to_bool cres.val))
-            ((when (xor is_while cbool))
-             (evo_normal (continuing cres.env)))
-            ((evob limit1) (tick_loop_limit limit))
-            ((evs env2) (with-rule-composition :aslctrl :continuing (eval_block cres.env body)))
-            ((when (zp clk))
-             (evo_error "DE_LE: Loop limit ran out" (stmt-fix body) (list (stmt->pos_start body)))))
-         (evtailcall (with-rule-composition :aslpo :continuing
-                       (eval_loop env2 is_while limit1 e_cond body :clk (1- clk))))))
+            (again (not (xor is_while cbool))))
+         (with-choice-graph nil e_cond (v_bool again) t
+           (b* (((unless again) (evo_normal (continuing cres.env)))
+                ((evob limit1) (tick_loop_limit limit))
+                ((evs env2) (eval_block cres.env body))
+                ((when (zp clk))
+                 (evo_error "DE_LE: Loop limit ran out" (stmt-fix body) (list (stmt->pos_start body)))))
+             (evtailcall (with-graph-composition :aslpo
+                           (eval_loop env2 is_while limit1 e_cond body :clk (1- clk))))))))
+
 
      (define eval_block ((env env-p)
                          (x stmt-p)

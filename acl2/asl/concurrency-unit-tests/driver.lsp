@@ -49,6 +49,7 @@
 ;; Unsupported action shapes are a harness error, never an omitted event.
 (define unit-print-node ((node graph-node-p))
   (b* (((graph-node n) node)
+       ((when (eq n.direction :branch)) (cw "ASL-BRANCH ~x0~%" n.id))
        (dir (if (eq n.direction :read) "R" "W"))
        ((when (and (eq n.scope :memory) (natp n.identifier)
                    (val-case n.value :v_bitvector)))
