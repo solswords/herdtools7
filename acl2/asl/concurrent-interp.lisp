@@ -65,6 +65,7 @@ expressions. A literal occupies its own position with an empty fragment.")
   ((memory-reads true-listp "Remaining externally supplied raw memory-read values, in replay order.
 A successful read consumes the head, which must be an unsigned integer fitting its width.
 Writes leave the list alone. An empty list is valid until another raw read is requested.")
+   (address-ports acl2::nat-listp "Event IDs in address actuals of successful raw accesses.")
    (next-id natp "Next unused ID, initially zero. Allocating an event or entering a
 subprogram advances this shared supply. Returning to the caller preserves the advanced ID."
             :default 0)
@@ -624,13 +625,28 @@ labels each write with the assignment operand and splits the bits in the environ
 (defmacro with-primitive-actuals (body)
   `(b* ((inputs (parallel-actuals (append call-parameters call-arguments)))
         (context (change-graph-context
-                  context :fragment (compose-fragments (graph-context->fragment context) nil inputs))))
-     ,body))
+                  context :fragment (compose-fragments (graph-context->fragment context) nil inputs)))
+        ((mv result orac context) ,body)
+        ((unless (eval_result-case result :ev_normal)) (mv result orac context))
+        (values (func_result->vals (ev_normal->res result)))
+        ((unless (consp values)) (mv result orac context)))
+     ;; The supported native functions and raw reads each return one value.
+     (with-scalar-return (car values) (mv result orac context))))
+
+(define graph-node-ids ((nodes graph-nodes-p))
+  :returns (ids acl2::nat-listp)
+  (if (atom nodes) nil
+    (cons (graph-node->id (car nodes)) (graph-node-ids (cdr nodes)))))
 
 (defmacro with-graph-memory (name params args env body)
   `(if (member-equal ,name '("read_memory" "write_memory"))
        (with-primitive-actuals
-         (mv-let (res context) (graph-memory-access ,name ,params ,args ,env context)
+         (b* (((mv res context) (graph-memory-access ,name ,params ,args ,env context))
+              (context (if (and (consp call-arguments) (eval_result-case res :ev_normal))
+                           (change-graph-context context :address-ports
+                             (append (graph-node-ids (execution-fragment->nodes (car call-arguments)))
+                                     (graph-context->address-ports context)))
+                         context)))
            (mv res orac context)))
      ,body))
 

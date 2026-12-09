@@ -5,10 +5,33 @@ from run import Graph, Outcome, compare, compare_results, herd_graph, herd_excep
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_address_port_roles(self):
+        nodes = {0: ("R", "main", 0, "address", 8), 1: ("R", "main", 0, "payload", 8),
+                 2: ("W", "@memory", 0, 8, (8, 8))}
+        edges = {(0, "data", 2), (1, "data", 2), (0, "po", 2), (1, "po", 2)}
+        acl = Graph(nodes, edges, {0})
+        self.assertIsNone(compare(acl, Graph(nodes, edges, {0})))
+        self.assertIsNotNone(compare(acl, Graph(nodes, edges, {1})))
+
+    def test_raw_access_contract(self):
+        for record in ("memory\t0\t8\tW['0']=1",
+                       f"memory\t0\t24\tW['{'0' * 64}']=1",
+                       "unsupported-memory-attributes\t0"):
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                herd_graph([record], [])
+
+    def test_candidate_requires_one_valuation(self):
+        records = ['constraints\t"S2:=TRUE\\nS3:=S2 ? 3 : 5\\nS2:=S1==0"',
+                   "node\t0\tW0:main.0.result=S3"]
+        self.assertEqual(herd_graph(records, [], {"S1": 0}).nodes[0][-1], 3)
+        with self.assertRaises(ValueError):
+            herd_graph(records, [], {"S1": 1})
+
     def test_memory_replay_tracks_read_occurrences(self):
-        records = ["memory\t1\t8\tR['0']=S1", "memory\t2\t8\tR['0']=S2",
+        zero, one = "0" * 64, "0" * 63 + "1"
+        records = [f"memory\t1\t8\tR['{zero}']=S1", f"memory\t2\t8\tR['{zero}']=S2",
                    'constraints\t"S4:=ToAArch64(S3)\\nS3:=ToBV8(S2)"',
-                   "memory\t3\t8\tW['1']=S4"]
+                   f"memory\t3\t8\tW['{one}']=S4"]
         graph = herd_graph(records, [17, 255])
         self.assertEqual([node[-1] for node in graph.nodes.values()],
                          [(8, 17), (8, 255), (8, 255)])

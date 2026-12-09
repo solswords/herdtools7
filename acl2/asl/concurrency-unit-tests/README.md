@@ -42,7 +42,7 @@ The cases cover all five access widths, zero and maximum 64-bit addresses,
 high-bit payloads, repeated reads around a store, a skipped read, and copying
 a loaded byte to another address. Herd's ToAArch64 conversion accepts
 bitvectors up to 64 bits; the 128-bit store is a separate unsupported case.
-Load comparisons currently expose Herd's additional primitive return slots.
+Both evaluators emit primitive return-slot accesses for successful loads.
 
 `PASS` means the selected comparison found an isomorphism. `DIFF` reports
 a semantic difference. `ERROR` reports a tool failure or unsupported input.
@@ -65,16 +65,23 @@ visible and fail the comparison.
   `main.return-0`, including incident edges. This is a focused test of the
   remaining events. It still checks callee return slots, local accesses,
   and branch events. Neither mode checks normal return values separately, fragment
-  output sets, register ports, or memory-model relations.
-- The supported cases use a single raw candidate, integer, boolean and bitvector
+  output sets or memory-model relations. Each mode checks address-port membership
+  with the same bijection used for events and edges.
+- The supported cases use integer, boolean and bitvector
   local and global accesses, named record fields of these types, nested tuple
   values containing integers, bitvectors or booleans,
   and plain memory primitives with concrete addresses. For
   each read, a supplied integer binds the fresh Herd read symbol and
   its `ToBV` constraint determines the bitvector written to the return slot.
-  The runner rejects unsupported constraints and actions. Programs depending
-  on symbolic branches or a general constraint solver are outside this suite.
-  Global declaration initialization uses the existing sequential ACL2 helper.
+  A sibling `.replay.json` can supply ACL2 integer oracle words and integer
+  bindings for free Herd symbols. For example, `replay-branch` supplies
+  `{"oracle":[1],"symbols":{"S1":1}}` for a choice in 0..1. Oracle words
+  encode the ACL2 type-specific choice; symbol names come from the raw export.
+  Each candidate gets fresh bindings. Every equation must agree with the
+  same valuation, including branch predicates. Supported expressions include
+  equality, ternary selection, ToBV and ToAArch64. Unsupported expressions
+  report ERROR. An inconsistent candidate cannot satisfy the comparison.
+  Global initialization and main share a concurrent graph context.
   Several coverage fixtures exercise features beyond these comparator capabilities.
 
 ## Outcomes and return boundaries
@@ -216,8 +223,7 @@ zero-width read starting just past the word, standalone ASLRef reports
 
 ## Additional language coverage
 
-The failure fixtures deliberately have reachable dynamic errors. Replay of
-a chosen ASL `ARBITRARY` value remains outside the runner's supported inputs.
+The failure fixtures deliberately have reachable dynamic errors. See the replay sidecars for concrete integer choices.
 
 | Fixtures (under `cases/`) | Behavior to inspect |
 | --- | --- |
@@ -230,7 +236,7 @@ a chosen ASL `ARBITRARY` value remains outside the runner's supported inputs.
 | `early-return`, `catch-rethrow` | A nested return, a write before a throw, skipped fallthrough, and a named handler that throws the caught value to its caller. |
 | `assertion-failure`, `loop-limit-exhausted` | Dynamic error codes for a failed assertion and an exhausted loop limit. |
 | `pattern-and-type-bound`, `arbitrary-branch` | Dependencies from a conversion bound and a range pattern, and control flow consuming a nondeterministic choice. |
-| `memory-address-and-data` | Independent local reads supply the address and data of an 8-bit store. Checking Herd's address-port classification requires additional comparator support. |
+| `memory-address-and-data` | Independent local reads supply the address and data of an 8-bit store. The comparison checks which source belongs to the address port. |
 
 To check fixture syntax and typing from this directory:
 

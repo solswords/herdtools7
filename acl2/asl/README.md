@@ -137,17 +137,14 @@ value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
 ### Current differences and coverage limits
 
 - Graph generation is partial. The evaluator can return a normal ASL result
-  for a construct whose graph annotations are incomplete. In particular,
-  primitive return slots and memory address dependencies still need work.
+  for a construct whose graph annotations are incomplete.
   Direct calls retain the sequential singleton-array value for tuple returns.
   The graph context also records the scoped return slots.
   Fragments collected before an interpreter error are diagnostic.
 - Conditional edges implement the specification's `ordered_ctrl`. Herd can
-  insert a branch/commit event or use its backend ternary operation. The raw
-  memory operations currently collect argument outputs into one data
-  dependency. Herd identifies address ports and distinguishes access
-  annotations. Architectural register accesses, extended memory primitives,
-  and those annotations remain to be implemented. This book operates before
+  insert a branch/commit event or use its backend ternary operation. Raw memory accesses carry data dependencies from actuals and the graph context
+  marks events in the address argument as address ports. Architectural register
+  accesses and extended memory primitives remain to be implemented. This book operates before
   `asl.cat` and does not construct reads-from edges.
 - The sequential generator erases the graph annotations before saving the
   command used by the existing trace and arbvals generators. The sequential
@@ -326,15 +323,24 @@ milestones. [ASL rules](../../asllib/doc/asl.spec) · [Herd ASL backend](../../h
    while readback observes the field's stored bits. Herd emits declaration
    writes and labels collection writes with the individual field values.
    Direct ACL2 regressions check the specification graphs for these cases.
-5. **Finish the primitive contract and concrete replay.** Compare the address
-   and write-data contributions independently, including Herd's address ports.
-   Check raw access widths and attributes, then enumerate the architectural
-   register and extended memory primitives needed by the target ASL programs.
-   Extend concrete replay for `ARBITRARY`, multiple external reads, and
-   symbolic branches. Require one satisfying valuation for the entire Herd
-   candidate and one consistent renaming of events and invocation scopes.
-   A plain store with independent address and payload reads is the first
-   port-sensitive acceptance test.
+5. **Primitive contract and concrete replay.** Raw loads and native value-returning
+   primitives now write a callee return slot for normal call consumption. Full
+   comparison preserves the raw access direction, width, 64-bit address, value,
+   address-port membership, and a single renaming of events and scopes. Raw Herd
+   memory events must be neutral, explicit virtual accesses. The independent
+   address/payload store and the swapped-port comparator test exercise this.
+   Integer oracle replay, repeated external reads, equality guards and ternary
+   constraints are covered by the [harness](concurrency-unit-tests/README.md).
+
+   The architectural extension inventory follows [Herd's ASL primitive declarations](../../herd/ASLSemPrimitives.asl):
+   `read_register` and `write_register` access numbered 64-bit registers.
+   `read_memory_gen` and `write_memory_gen` add an access descriptor and access
+   class. `ReadPtePrimitive` and `WritePtePrimitive` access page tables.
+   Translation uses `ComputePtePrimitive`, `GetOAPrimitive`, `OffsetPrimitive`,
+   `IsVirtual`, `GetHaPrimitive` and `GetHdPrimitive`. Faults and barriers
+   require `DataAbortPrimitive`, `primitive_isb`, `primitive_dmb` and
+   `primitive_dsb`. These extensions require distinct location, attribute,
+   fault or barrier representations beyond the plain read/write contract.
 6. **Close the rule and proof coverage.** Track each executable rule against
    its annotation, fixture, and any justified Herd divergence. Check normal
    return values and fragment outputs in addition to labeled graph relations.

@@ -23,12 +23,16 @@ class Graph:
     nodes: dict = field(default_factory=dict)
     edges: set = field(default_factory=set)
 
+    address_ports: set = field(default_factory=set)
+
     def add(self, key, label):
         if key in self.nodes:
             raise ValueError(f"duplicate event {key}")
         self.nodes[key] = label
 
     def validate(self):
+        if self.address_ports - self.nodes.keys():
+            raise ValueError("unknown address port")
         for a, _, b in self.edges:
             if a not in self.nodes or b not in self.nodes:
                 raise ValueError(f"unknown endpoint in {a} -> {b}")
@@ -36,7 +40,8 @@ class Graph:
     def body(self):
         nodes = {i: n for i, n in self.nodes.items()
                  if not (n[1] == "main" and n[3] == "return-0")}
-        return Graph(nodes, {(a, r, b) for a, r, b in self.edges if a in nodes and b in nodes})
+        return Graph(nodes, {(a, r, b) for a, r, b in self.edges if a in nodes and b in nodes},
+                     self.address_ports.intersection(nodes))
 
 
 def reachability(edges):
@@ -64,8 +69,14 @@ def compare(acl, herd):
     if inventory != other:
         return f"events only in ACL2 {dict(inventory-other)}; only in Herd {dict(other-inventory)}"
 
+    acl_ports = Counter(label(acl.nodes[i]) for i in acl.address_ports)
+    herd_ports = Counter(label(herd.nodes[i]) for i in herd.address_ports)
+    if acl_ports != herd_ports:
+        return f"address ports only in ACL2 {dict(acl_ports-herd_ports)}; only in Herd {dict(herd_ports-acl_ports)}"
+
     left, right = relations(acl, True), relations(herd, False)
-    options = {a: [b for b, m in herd.nodes.items() if label(n) == label(m)]
+    options = {a: [b for b, m in herd.nodes.items() if label(n) == label(m)
+                        and (a in acl.address_ports) == (b in herd.address_ports)]
                for a, n in acl.nodes.items()}
     keys = sorted(options, key=lambda a: len(options[a]))
 
@@ -186,7 +197,19 @@ def herd_aggregate(text):
 
 def herd_result(binary, source, output=None):
     lines = execute([binary, "--raw-records", str(source)], cwd=ROOT, output=output).splitlines()
-    return parse_herd_result(lines)
+    if lines[:1] != ["candidate\t0"]:
+        return [parse_herd_result(lines)]
+    candidates = []
+    start = 0
+    for end, line in enumerate(lines):
+        if line == "end":
+            if lines[start] != f"candidate\t{len(candidates)}":
+                raise ValueError("invalid Herd candidate sequence")
+            candidates.append(parse_herd_result(["candidate\t0", *lines[start+1:end+1]]))
+            start = end + 1
+    if start != len(lines) or not candidates:
+        raise ValueError("incomplete Herd candidates")
+    return candidates
 
 
 def parse_herd_result(lines):
@@ -232,11 +255,48 @@ def tuple_value(text):
     return acl_component(items)
 
 
-def herd_graph(lines, reads):
+class InconsistentCandidate(ValueError):
+    """A concrete replay contradicts an equation of this candidate."""
+
+
+def replay_operand(token, symbols):
+    if token in ("TRUE", "FALSE"):
+        return ("bool", token == "TRUE")
+    if re.fullmatch(r"-?\d+", token):
+        return int(token)
+    if re.fullmatch(r"'[01]*'", token):
+        return (len(token) - 2, int(token[1:-1] or "0", 2))
+    if re.fullmatch(r"S\d+", token):
+        return symbols[token]
+    raise ValueError(f"unsupported symbolic operand: {token}")
+
+
+def replay_expression(expr, symbols):
+    if m := re.fullmatch(r"(ToBV\d+|ToAArch64)\((S\d+)\)", expr):
+        operand = symbols[m[2]]
+        if m[1] == "ToAArch64" and isinstance(operand, tuple) and type(operand[0]) is int and operand[0] <= 64:
+            width, bits = operand
+            return bits - (1 << 64) if width == 64 and bits >> 63 else bits
+        if m[1].startswith("ToBV") and type(operand) is int:
+            width = int(m[1][4:])
+            return (width, operand % (1 << width))
+    elif "==" in expr:
+        left, right = expr.split("==", 1)
+        return ("bool", replay_operand(left, symbols) == replay_operand(right, symbols))
+    elif m := re.fullmatch(r"(S\d+) \? (\S+) : (\S+)", expr):
+        condition = symbols[m[1]]
+        if condition in (("bool", True), ("bool", False)):
+            return replay_operand(m[2] if condition[1] else m[3], symbols)
+    else:
+        return replay_operand(expr, symbols)
+    raise ValueError(f"unsupported Herd conversion or choice: {expr}")
+
+
+def herd_graph(lines, reads, bindings=None):
     g = Graph()
     records = [line.split("\t") for line in lines]
     supplied = iter(reads)
-    symbols = {}
+    symbols = dict(bindings or {})
     memory = {}
     for record in records:
         if record[0] != "memory":
@@ -247,16 +307,18 @@ def herd_graph(lines, reads):
             raise ValueError(f"unsupported memory access: {action}")
         d, addr, value = match.groups()
         width = int(size)
+        if width not in (8, 16, 32, 64, 128) or len(addr) != 64:
+            raise ValueError(f"invalid raw memory size or address: {record}")
         if d == "R":
             concrete = next(supplied, None)
             if concrete is None or not 0 <= concrete < (1 << width):
-                raise ValueError("missing or out-of-range concrete read")
+                raise InconsistentCandidate("missing or out-of-range concrete read")
             if not value.startswith("S") or value in symbols:
                 raise ValueError("expected a fresh symbolic read value")
             symbols[value] = concrete
         memory[int(i)] = (d, int(addr, 2), width, value)
     if next(supplied, None) is not None:
-        raise ValueError("unused concrete read on Herd side")
+        raise InconsistentCandidate("unused concrete read on Herd side")
 
     # Deliberately small constraint language. Reject unknown constraints,
     # even if their symbols do not occur in a displayed action.
@@ -265,20 +327,17 @@ def herd_graph(lines, reads):
     while pending:
         deferred = []
         for line in pending:
-            m = re.fullmatch(r"(S\d+):=(ToBV\d+|ToAArch64)\((S\d+)\)", line)
-            if not m or m[1] in symbols:
+            m = re.fullmatch(r"(S\d+):=(.+)", line)
+            if not m:
                 raise ValueError(f"unsupported Herd constraint: {line}")
-            if m[3] not in symbols:
+            try:
+                value = replay_expression(m[2], symbols)
+            except KeyError:
                 deferred.append(line)
                 continue
-            operand = symbols[m[3]]
-            if m[2] == "ToAArch64" and isinstance(operand, tuple) and operand[0] <= 64:
-                symbols[m[1]] = operand[1]
-            elif m[2].startswith("ToBV") and isinstance(operand, int):
-                width = int(m[2][4:])
-                symbols[m[1]] = (width, operand % (1 << width))
-            else:
-                raise ValueError(f"unsupported Herd conversion: {line}")
+            if m[1] in symbols and symbols[m[1]] != value:
+                raise InconsistentCandidate(line)
+            symbols[m[1]] = value
         if deferred == pending:
             raise ValueError(f"unresolved Herd constraint: {pending[0]}")
         pending = deferred
@@ -319,6 +378,8 @@ def herd_graph(lines, reads):
                 g.add(int(i), ("branch", "", 0, action, None))
             else:
                 raise ValueError(f"unsupported Herd action: {action}")
+        elif fields[0] == "addr-port":
+            g.address_ports.add(int(fields[1]))
         elif fields[0] == "edge":
             _, a, r, b = fields
             g.edges.add((int(a), r, int(b)))
@@ -332,7 +393,7 @@ def lisp_string(path):
     return '"' + str(path).replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-def acl_result(args, source, tmp, reads):
+def acl_result(args, source, tmp, reads, oracle=None):
     ast = tmp / "ast.lsp"
     command = [args.aslref, "--print-lisp", "--no-exec", "--primitives",
                str(HERE / "memory-primitives.asl"), str(source)]
@@ -340,6 +401,15 @@ def acl_result(args, source, tmp, reads):
         execute(command, output=ast)
     else:
         ast.write_text(execute(command))
+    oracle_setup = ""
+    oracle_check = ""
+    if oracle is not None:
+        if not isinstance(oracle, list) or any(type(v) is not int for v in oracle):
+            raise ValueError("oracle replay requires a list of integers")
+        words = " ".join(map(str, oracle))
+        oracle_setup = f"(orac (acl2::update-oracle-mode 3 orac)) (orac (acl2::update-oracle-st (quote ({words} :replay-end)) orac))"
+        oracle_check = """(- (or (equal (acl2::oracle-st orac) '(:replay-end))
+                              (cw "ORACLE-LENGTH-MISMATCH~%")))"""
     script = f'''
 (include-book "portcullis")
 (in-package "ASL")
@@ -348,8 +418,9 @@ def acl_result(args, source, tmp, reads):
 (set-inhibit-output-lst (quote (warning)))
 (acl2::set-fmt-hard-right-margin 1000 state)
 (acl2::set-fmt-soft-right-margin 1000 state)
-(b* ((- (cw "~%UNIT-BEGIN~%"))
+(b* ({oracle_setup} (- (cw "~%UNIT-BEGIN~%"))
      ((mv res orac) (unit-run (@ :static-env) (@ :ast) (quote ({" ".join(map(str, reads))})) orac))
+     {oracle_check}
      (- (unit-print-outcome res))
      (- (cw "UNIT-END~%")))
   (mv nil orac))
@@ -362,6 +433,8 @@ def acl_result(args, source, tmp, reads):
     chunk = re.search(r"^UNIT-BEGIN\n(.*?)^UNIT-END$", out, re.M | re.S)
     if "ACL2 Error" in out or not chunk:
         raise ValueError(f"ACL2 evaluation failed:\n{out[-3000:]}")
+    if "ORACLE-LENGTH-MISMATCH" in chunk[1]:
+        raise ValueError("ASL execution consumed a different number of oracle words")
     records, marker, terminal = chunk[1].partition("OUTCOME ")
     if not marker:
         raise ValueError(f"missing ACL2 outcome: {chunk[1][-1000:]}")
@@ -440,6 +513,8 @@ def acl_graph(lines):
         elif fields[0] == "ASL-MEMORY":
             _, i, d, addr, width, value = fields
             g.add(int(i), (d, "@memory", 0, int(addr), (int(width), int(value))))
+        elif fields[0] == "ASL-ADDR-PORT":
+            g.address_ports.add(int(fields[1]))
         elif fields[0] == "ASL-EDGE":
             _, a, r, b = fields
             g.edges.add((int(a), {":ASLDATA": "data", ":ASLPO": "po", ":ASLCTRL": "ctrl"}[r], int(b)))
@@ -449,14 +524,15 @@ def acl_graph(lines):
     return g
 
 
-def compare_results(acl, herd, reads, body):
+def compare_results(acl, herd, reads, body, bindings=None):
     a_result, a_records = acl
     h_result, h_records = herd
     if a_result != h_result:
         return f"outcome ACL2 {a_result}; Herd {h_result}"
     if a_result.kind == "error":
         return None
-    a, h = acl_graph(a_records), herd_graph(h_records, reads)
+    a = acl_graph(a_records)
+    h = herd_graph(h_records, reads, bindings)
     return compare(a.body(), h.body()) if body and a_result.kind == "normal" else compare(a, h)
 
 
@@ -470,10 +546,28 @@ def run_case(index, source, args, root):
             workdir = tempfile.TemporaryDirectory()
         with workdir as tmp:
             reads = memory_reads(source)
-            a = acl_result(args, source.resolve(), Path(tmp), reads)
+            path = source.with_suffix(".replay.json")
+            replay = json.loads(path.read_text()) if path.exists() else {}
+            if path.exists() and (not isinstance(replay, dict) or set(replay) != {"oracle", "symbols"}):
+                raise ValueError("expected oracle and symbols in replay file")
+            bindings = replay.get("symbols", {})
+            if not isinstance(bindings, dict) or any(not re.fullmatch(r"S\d+", k) or type(v) is not int
+                                                     for k, v in bindings.items()):
+                raise ValueError("expected integer symbol bindings")
+            a = acl_result(args, source.resolve(), Path(tmp), reads, replay.get("oracle"))
             h = herd_result(args.aslgraph, source.resolve(),
                            Path(tmp) / "herd.tsv" if args.keep_output else None)
-        diff = compare_results(a, h, reads, args.body)
+        differences = []
+        for candidate in h:
+            try:
+                diff = compare_results(a, candidate, reads, args.body, bindings)
+            except InconsistentCandidate:
+                continue
+            if diff is None:
+                break
+            differences.append(diff)
+        else:
+            diff = differences[0] if differences else "no candidate satisfies the concrete replay"
         status = "DIFF" if diff else "PASS"
         if not diff and a[0].kind == "error":
             diff = f"matching {a[0].kind} {a[0].detail} (outcome only)"

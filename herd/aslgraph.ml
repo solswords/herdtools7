@@ -1181,10 +1181,13 @@ let write_raw_records index (outcome, cs, es) =
   E.EventSet.iter
     (fun event ->
       let action = event.E.action in
-      if GraphSem.Act.is_mem action then
+      if GraphSem.Act.is_mem action then begin
+        (match action with
+         | GraphSem.Act.Access (_, _, _, _, (AArch64Annot.N, AArch64Explicit.Exp, Access.VIR)) -> ()
+         | _ -> printf "unsupported-memory-attributes\t%d\n" event.E.eiid);
         printf "memory\t%d\t%d\t%s\n" event.E.eiid
           (MachSize.nbits (GraphSem.Act.get_mem_size action)) (E.pp_action event)
-      else printf "node\t%d\t%s\n" event.E.eiid (E.pp_action event))
+      end else printf "node\t%d\t%s\n" event.E.eiid (E.pp_action event))
     es.E.events;
   let edges label relation =
     E.EventRel.iter
@@ -1192,6 +1195,8 @@ let write_raw_records index (outcome, cs, es) =
       relation
   in
   edges "po" (E.EventTransRel.to_implicitely_transitive_rel es.E.partial_po);
+  E.EventMap.iter (fun e port -> if port = Port.Addr then
+    printf "addr-port\t%d\n" e.E.eiid) es.E.ports;
   edges "data" es.E.intra_causality_data;
   edges "ctrl" es.E.intra_causality_control;
   edges "order" es.E.intra_causality_order;

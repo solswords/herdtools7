@@ -904,7 +904,7 @@ function shouldn't be called.</p>"
       ;; (("HexStr"   nil (:v_int))   (ev_normal (list (v_string (coerce (explode-atom a0.val 16) 'string)))))
       (("FloorLog2" nil (:v_int))  (if (< 0 a0.val)
                                        (ev_normal (list (v_int (1- (integer-length a0.val)))))
-                                     (ev_error "Nonpositive argument to FloorLog2" (val-fix a0) nil)))
+                                     (ev_error "DE_DAF: Nonpositive argument to FloorLog2" (val-fix a0) nil)))
 
       (-                           (ev_error "Bad primitive" (list name
                                                                    (vallist-fix params)

@@ -80,7 +80,8 @@
               (equal (func_result->vals (ev_normal->res result)) (list val))
               (equal (graph-context->memory-reads context) '(19))
               (equal (execution-fragment->nodes (graph-context->fragment context))
-                     (list (list 1 :read :memory 128 val))))
+                     (list (list 1 :read :memory 128 val)
+                           (list 2 :write (list "read_memory" 0) "return-0" val))))
          orac))))
 
 (local (define run-graph-test-memory-call ()

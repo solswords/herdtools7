@@ -101,6 +101,12 @@
         :v_record (unit-print-throw-fields thrown.val.rec)
         :otherwise (cw "UNSUPPORTED exception value~%")))))
 
+(define unit-print-address-ports ((nodes graph-nodes-p) (ports acl2::nat-listp))
+  (b* (((when (atom nodes)) nil)
+       (id (graph-node->id (car nodes)))
+       (- (and (member id ports) (cw "ASL-ADDR-PORT ~x0~%" id))))
+    (unit-print-address-ports (cdr nodes) ports)))
+
 (define unit-run ((tenv static_env_global-p) (ast ast-p) (reads true-listp) orac)
   (b* (((mv result orac context) (eval_main-graph tenv ast (initial-graph-context reads)))
        ((when (eval_result-case result :ev_error))
@@ -109,6 +115,7 @@
         (mv (ev_error "Unused external reads" reads nil) orac))
        (frag (graph-context->fragment context))
        (- (cw "UNIT-GRAPH~%"))
+       (- (unit-print-address-ports (execution-fragment->nodes frag) (graph-context->address-ports context)))
        (- (unit-print-nodes (execution-fragment->nodes frag)))
        (- (unit-print-edges (execution-fragment->edges frag))))
     (mv result orac)))
