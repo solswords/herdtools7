@@ -6,6 +6,30 @@ module AST = Asllib.AST
 
 type graph_mode = Raw | Projected
 
+(* Each stream is in dynamic execution order. Take values inside monadic
+   continuations so constructing an untaken branch consumes nothing. *)
+let concrete = ref false
+let memory_reads = Queue.create ()
+let arbitrary_values = Queue.create ()
+
+let take_value option values =
+  if Queue.is_empty values then raise (Arg.Bad ("Missing " ^ option ^ " value."));
+  Queue.take values
+
+let integer_value s =
+  try Z.of_string s with Invalid_argument _ ->
+    raise (Arg.Bad (sprintf "Expected an integer, got %S." s))
+
+let check_width width n =
+  if width < 0 || Z.sign n < 0 || Z.numbits n > width then
+    raise (Arg.Bad (sprintf "%s does not fit in %d bits." (Z.to_string n) width))
+
+let check_consumed () =
+  List.iter (fun (opt, q) ->
+    if not (Queue.is_empty q) then
+      raise (Arg.Bad (sprintf "%d unused %s values." (Queue.length q) opt)))
+    ["--read", memory_reads; "--arbitrary", arbitrary_values]
+
 type args = {
   mutable inputs : string list;
   mutable output : string option;
@@ -26,6 +50,11 @@ let parse_args () =
   let speclist =
     Arg.align
       [
+        ("--concrete", Arg.Set concrete, " Use supplied values for memory reads and ARBITRARY.");
+        ("--read", Arg.String (fun s -> Queue.add s memory_reads),
+         "N Supply the next unsigned memory read value (repeatable, requires --concrete).");
+        ("--arbitrary", Arg.String (fun s -> Queue.add s arbitrary_values),
+         "VALUE Supply the next scalar ARBITRARY value (repeatable, requires --concrete).");
         ("-0", Arg.Unit (fun () -> args.version <- `ASLv0), " Parse input as ASLv0.");
         ("-1", Arg.Unit (fun () -> args.version <- `ASLv1), " Parse input as ASLv1 (default).");
         ("-o", Arg.String (fun s -> args.output <- Some s), "FILE Write dot output to FILE.");
@@ -54,6 +83,8 @@ let parse_args () =
   in
   Arg.parse speclist set_input usage;
   let inputs = List.rev args.inputs in
+  if not !concrete && not (Queue.is_empty memory_reads && Queue.is_empty arbitrary_values) then
+    raise (Arg.Bad "Replay values require --concrete.");
   if List.is_empty inputs then raise (Arg.Bad "No input file supplied.")
   else if args.raw_records && (args.mode <> Raw || Option.is_some args.output) then
     raise (Arg.Bad "--raw-records requires raw mode and writes to stdout.")
@@ -307,9 +338,6 @@ module GraphBackend = struct
     | V.Val c -> c
     | V.Var id -> Constant.Frozen id
 
-  let v_unknown_of_type ~eval_expr_sef:(_ : AST.expr -> value m) _t =
-    return (V.fresh_var ())
-
   let v_of_literal =
     let open AST in
     let open ASLScalar in
@@ -329,6 +357,54 @@ module GraphBackend = struct
   let v_to_z = function
     | V.Val (Constant.Concrete (ASLScalar.S_Int i)) -> Some i
     | _ -> None
+
+  let v_unknown_of_type ~eval_expr_sef (t : AST.ty) =
+    if not !concrete then return (V.fresh_var ())
+    else
+      let eval_integer expr =
+        let* v = eval_expr_sef expr in
+        match v_to_z v with
+        | Some n -> return n
+        | None -> raise (Arg.Bad "Expected a concrete integer type bound.")
+      in
+      let* () = return () in
+      let s = take_value "--arbitrary" arbitrary_values in
+      let bad () = raise (Arg.Bad (sprintf "Invalid ARBITRARY value %S for %s."
+        s (Asllib.PP.ty_to_string t))) in
+      let open AST in
+      match t.desc with
+      | T_Int constraints ->
+          let n = integer_value s in
+          let rec matches = function
+            | [] -> return false
+            | c :: rest ->
+                let* ok = (match c with
+                  | Constraint_Exact e ->
+                      let* x = eval_integer e in return (Z.equal n x)
+                  | Constraint_Range (lo, hi) ->
+                      let* l = eval_integer lo and* h = eval_integer hi in
+                      return (Z.leq l n && Z.leq n h)) in
+                if ok then return true else matches rest
+          in
+          let* ok = (match constraints with
+            | UnConstrained -> return true
+            | WellConstrained (cs, _) -> matches cs
+            | _ -> bad ()) in
+          if ok then return (v_of_literal (L_Int n)) else bad ()
+      | T_Bool ->
+          (match String.lowercase_ascii s with
+           | "true" -> return (v_of_literal (L_Bool true))
+           | "false" -> return (v_of_literal (L_Bool false))
+           | _ -> bad ())
+      | T_Bits (width, _) ->
+          let* w = eval_integer width in
+          if not (Z.fits_int w) then bad ();
+          let width = Z.to_int w and n = integer_value s in
+          check_width width n;
+          return (v_of_literal (L_BitVector (Asllib.Bitvector.of_z width n)))
+      | T_String -> return (v_of_literal (L_String s))
+      | T_Enum labels when List.mem s labels -> return (v_of_literal (L_Label s))
+      | _ -> bad ()
 
   let v_to_label = function
     | V.Val (Constant.Concrete (ASLScalar.S_Label l)) -> l
@@ -718,7 +794,18 @@ module GraphBackend = struct
   let do_read_memory ii addr_m datasize_m an aexp acc =
     let* addr = M.as_addr_port addr_m and* datasize = datasize_m in
     let sz = datasize_to_machsize datasize in
-    read_loc sz (A.Location_global addr) an aexp acc ii
+    let loc = A.Location_global addr in
+    if not !concrete then read_loc sz loc an aexp acc ii
+    else
+      let n = integer_value (take_value "--read" memory_reads) in
+      check_width (MachSize.nbits sz) n;
+      let v = v_of_literal (AST.L_Int n) in
+      (* Consider exposing read_loc_with_value in the events monad so this
+         path and read_loc share read-event construction, while read_loc
+         still allocates a fresh variable at each complete monad call. *)
+      let action = Act.Access (Dir.R, loc, v, sz, (an, aexp, acc)) in
+      let* () = M.mk_singleton_es action ii in
+      to_bv sz v
 
   let do_write_memory ii addr_m datasize_m value_m an aexp acc =
     let* addr = M.as_addr_port addr_m
@@ -730,6 +817,7 @@ module GraphBackend = struct
   let read_register ~reg:r_m =
     let* rval = r_m in
     let ii = use_current_ii () in
+    if !concrete then raise (Arg.Bad "Concrete replay does not support architectural register reads.");
     let loc = virtual_to_loc_reg rval ii in
     read_loc MachSize.Quad loc aneutral aexp areg ii >>= from_aarch64_val
 
@@ -1250,11 +1338,12 @@ let main () =
   if args.raw_records then begin
     match GraphSem.M.get_outputs_with_values
             (run_raw_entry static_env main_name ast) with
-    | executions -> List.iteri write_raw_records executions
+    | executions -> check_consumed (); List.iteri write_raw_records executions
     | exception Asllib.Error.ASLException error ->
         let open Asllib.Error in
         (match ErrorCode.of_error error with
          | Some (ErrorCode.Dynamic _ as code) ->
+             check_consumed ();
              printf "outcome\terror\t%s\n" (ErrorCode.to_string code)
          | _ -> raise (ASLException error))
   end else
@@ -1262,6 +1351,7 @@ let main () =
     GraphSem.M.get_output_t (GraphInterpreter.run_typed static_env main_name ast) []
     |> List.rev
   in
+  check_consumed ();
   let outputs =
     match args.mode with
     | Raw -> List.map raw_output outputs
