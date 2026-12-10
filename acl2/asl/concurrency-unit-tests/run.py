@@ -45,12 +45,20 @@ class Graph:
 
 
 def reachability(edges):
-    result = set(edges)
-    while True:
-        expanded = result | {(a, d) for a, b in result for c, d in result if b == c}
-        if expanded == result:
-            return result
-        result = expanded
+    successors = {}
+    for a, b in edges:
+        successors.setdefault(a, set()).add(b)
+    result = set()
+    for start, neighbors in successors.items():
+        pending = list(neighbors)
+        reached = set()
+        while pending:
+            target = pending.pop()
+            if target not in reached:
+                reached.add(target)
+                pending.extend(successors.get(target, ()))
+        result.update((start, target) for target in reached)
+    return result
 
 
 def compare(acl, herd):
@@ -75,9 +83,19 @@ def compare(acl, herd):
         return f"address ports only in ACL2 {dict(acl_ports-herd_ports)}; only in Herd {dict(herd_ports-acl_ports)}"
 
     left, right = relations(acl, True), relations(herd, False)
-    options = {a: [b for b, m in herd.nodes.items() if label(n) == label(m)
+    # Straight-line execution often determines the entire mapping by rank.
+    left_rank = Counter(b for _, r, b in left if r == "before")
+    right_rank = Counter(b for _, r, b in right if r == "before")
+    options = {a: [b for b, m in herd.nodes.items() if left_rank[a] == right_rank[b] and label(n) == label(m)
                         and (a in acl.address_ports) == (b in herd.address_ports)]
                for a, n in acl.nodes.items()}
+    if all(len(bs) == 1 for bs in options.values()):
+        mapping = {a: bs[0] for a, bs in options.items()}
+        frames = {(acl.nodes[a][1:3], herd.nodes[b][1:3]) for a, b in mapping.items()}
+        if (len(set(mapping.values())) == len(mapping)
+                and len(frames) == len({a for a, _ in frames}) == len({b for _, b in frames})
+                and {(mapping[a], r, mapping[b]) for a, r, b in left} == right):
+            return None
     keys = sorted(options, key=lambda a: len(options[a]))
 
     def search(mapping):
@@ -410,6 +428,14 @@ def acl_result(args, source, tmp, reads, oracle=None):
     ast = tmp / "ast.lsp"
     command = [args.aslref, "--print-lisp", "--no-exec", "--primitives",
                str(HERE / "memory-primitives.asl"), str(source)]
+    flags_path = source.with_suffix(".aslref-args.json")
+    if flags_path.exists():
+        flags = json.loads(flags_path.read_text())
+        if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
+            raise ValueError(f"{flags_path}: expected a JSON array of command line arguments")
+        command[-1:-1] = flags
+    if args.no_primitives:
+        command.insert(1, "--no-primitives")
     if args.keep_output:
         execute(command, output=ast)
     else:
@@ -604,6 +630,8 @@ def main():
     p.add_argument("--keep-output", action="store_true",
                    help="retain per-case files in a new directory under the current directory")
     p.add_argument("--acl2", default=os.getenv("ACL2", str(ROOT.parent / "acl2/saved_acl2")))
+    p.add_argument("--no-primitives", action="store_true",
+                   help="ask ASLRef to export standard library bodies for ACL2")
     p.add_argument("--aslref", default=str(ROOT / "_build/default/asllib/aslref.exe"))
     p.add_argument("--herd-mode", choices=("concrete", "symbolic"), default="concrete",
                    help="Herd execution mode (default: %(default)s)")

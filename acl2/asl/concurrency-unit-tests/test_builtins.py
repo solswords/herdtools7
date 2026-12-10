@@ -14,6 +14,7 @@ class BuiltinTests(unittest.TestCase):
         aslref=os.getenv("ASLREF", ROOT / "_build/default/asllib/aslref.exe"),
         acl2=os.getenv("ACL2", ROOT.parent / "acl2/saved_acl2"),
         keep_output=False,
+        no_primitives=False,
     )
 
     def test_native_outcomes(self):

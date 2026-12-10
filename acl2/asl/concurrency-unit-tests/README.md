@@ -64,7 +64,7 @@ arm.
 | `collection-fields`, `storage-collection-disjoint` | Both write the correct field-sized values. ACL2 sends the payload to both field writes in parallel. Herd data-orders the second write after the first. |
 | `storage-type-all-bounds` | Both evaluate the operand and all three dynamic bounds. ACL2 makes the operand read a data source for the result write. Herd uses the bound reads as data sources. |
 | `storage-discard-evaluates-rhs` | ACL2 retains the argument read and call effects for the discarded RHS. Herd omits them. |
-| `exception-unmatched-unwinds` | The outer handler receives the same exception. ACL2 loses four events from inside the callee’s unmatched inner try, including the synthetic exception write. Herd retains them. |
+| `exception-unmatched-unwinds` | In this run Herd evaluated the unmatched inner try twice, producing two writes to distinct exception locations. ACL2 evaluated it once. The unmatched-catcher discrepancy is documented in [ConcurrentGraphDifferences](../../../asllib/doc/ConcurrentGraphDifferences.md#an-unmatched-catcher-repeats-the-protected-block). |
 | `builtin-floor-log2` | Both satisfy the value assertions. Herd runs the instrumented ASL library body, while ACL2 implements the operation as a primitive. The extra internal accesses and decisions prevent graph equality. |
 | `storage-array-read-negative`, `storage-array-read-past-end`, `storage-array-write-negative`, `storage-array-write-past-end`, `storage-slice-out-of-range` | ACL2 and native ASLRef raise `DE_BI`. Herd emits a normal raw candidate. For example, the negative array read leaves the invalid operation in a constraint on the result. |
 | `builtin-sint-empty` | ACL2 and native ASLRef raise `DE_DAF` on the zero-width signed conversion. Herd returns zero. |
@@ -283,3 +283,10 @@ The signed-width error uses a parameterized helper so it reaches execution.
 Run `python3 -B -m unittest test_builtins` to check native outcomes and the
 ACL2 rounding results independently of Herd's support for real values.
 Run `python3 run.py cases/builtin-*.asl` to compare execution graphs.
+
+
+A fixture can supply extra ACL2-side ASLRef arguments in a sibling
+`.aslref-args.json` file. Each string in the JSON array is one argument,
+including any spaces. Only `builtin-floor-log2.asl` supplies
+`["--no-primitives"]`, so its normal comparison executes the ASL library
+body on both sides. The zero and negative fixtures use the default primitives.
