@@ -1363,7 +1363,7 @@ return an error."
          (erase-graph-annotations (cdr x)))
         ((member-eq (car x) '(with-assignment-graph with-declaration-writes
                               with-tuple-return with-call-result with-formal-graphs
-                              with-exception-handler with-handler-scope graph-throw-env with-remaining-checks
+                              with-exception-handler with-remaining-checks
                               with-primitive-actuals with-empty-parts
                               with-loop-inputs with-choice-graph with-conversion-graph with-graph-access with-rule-composition with-graph-composition
                               with-graph-memory with-consumed-return with-scalar-return with-prepared-write))
@@ -2246,8 +2246,7 @@ see the local environment in any returned object.</p>
                        :ev_error (evo-return (change-ev_error bodyres :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))
                        :ev_throwing (evo-return (change-ev_throwing bodyres
                                                                     :env
-                                                                    (graph-throw-env bodyres.env
-                                                                      (change-env bodyres.env :local (empty-local-env)))
+                                                                    (change-env bodyres.env :local (empty-local-env))
                                                                     :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))))
            :sb_primitive (with-primitive-actuals
                           (b* (((evo primres) (eval_primitive name vparams vargs)))
@@ -2566,10 +2565,13 @@ otherwise block from a try statement apply and calls the appropriate block."
                (evo-return (rethrow_implicit throw blkres backtrace))))
             (env2 (declare_local_identifier env c.name throw.val))
             ((evbind-nonrec blkres)
-             (b* (((evs blkenv) (with-exception-handler c.name throw.val
-                                  (with-handler-scope c.name (eval_block env2 c.stmt))))
+             (b* (((evs blkenv) (with-exception-handler c.name throw.val (eval_block env2 c.stmt)))
                   (env3 (remove_local_identifier blkenv c.name)))
-               (evo_normal (continuing env3)))))
+               (evo_normal (continuing env3))))
+            ;; A throwing handler also carries a local environment out of its scope.
+            (blkres (eval_result-case blkres
+                      :ev_throwing (change-ev_throwing blkres :env (remove_local_identifier blkres.env c.name))
+                      :otherwise blkres)))
          (evo-return (rethrow_implicit throw blkres backtrace))))
 
 

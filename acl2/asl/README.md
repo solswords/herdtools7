@@ -149,8 +149,24 @@ value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
   signatures, oracle handling, primitive dispatch and return conventions are
   preserved. Loading `interp` additionally defines the erasure function and
   saves the annotated template. The generated concurrent recursion is admitted
-  with verified guards. A general theorem relating graph evaluation to
-  sequential evaluation remains outstanding.
+  with verified guards.
+
+### Execution erasure
+
+Include `concurrent-erasure` to use `eval_subprogram-graph-erasure` and the
+corresponding expression, statement, block and loop rewrite rules. For the
+same environment, clock, arguments and initial oracle, dropping the graph
+context gives the original evaluator’s complete result and final oracle.
+The incoming graph context is arbitrary. The result comparison includes
+environments and error details.
+
+The hypotheses are executable syntax predicates. Expressions include
+variables, literals, unary and binary operators, conditionals and Boolean
+`ARBITRARY`. Statements include sequences, declarations, returns, assertions,
+conditionals and all three loops. The subprogram theorem covers direct entry
+to bodies in this fragment and shared primitives. Nested calls, assignments, type conversions and handlers
+are outside this proof. The external memory overrides have a separate
+primitive contract. See [the erasure book](concurrent-erasure.lisp).
 
 Certify `concurrent-interp-tests` for executable examples on both assignment
 paths, repeated calls, conditional outputs, and external memory values.
@@ -251,7 +267,7 @@ Unnamed and fallback handlers simply order the incoming graph before their
 block. A handler that explicitly throws its bound value creates a fresh
 location. An unmatched try propagates the original location and graph.
 
-A throwing subprogram returns its throwing environment. Call unwinding
+A throwing subprogram returns its global environment with empty locals. Call unwinding
 restores the caller's locals and preserves the callee's global updates.
 Formal bindings remain in the graph when a subprogram throws. Ordinary
 expression premises can still short-circuit. [ASL dynamic rules](../../asllib/doc/asl.spec) ·

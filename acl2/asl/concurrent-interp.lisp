@@ -8,6 +8,12 @@
 (include-book "centaur/fty/baselists" :dir :system)
 (include-book "std/typed-lists/nat-listp" :dir :system)
 (include-book "std/strings/decimal" :dir :system)
+
+
+(local (in-theory (disable hons-assoc-equal append len nth update-nth acl2::member-of-cons
+                           member-equal not xor atom
+                           (tau-system))))
+
 (defenum graph-direction-p (:read :write :branch)
   :short "Whether an access observes or writes the value recorded in a graph node.")
 
@@ -190,21 +196,6 @@ described below.</p>")
                      (change-graph-context context :exception-slot incoming-slot)
                    context)))
      (mv result orac context)))
-
-(defmacro graph-throw-env (env sequential-env)
-  ;; EvalSubprogram propagates the throwing configuration. EvalCall restores
-  ;; the caller's locals once the exception crosses the actual call boundary.
-  (declare (ignore sequential-env))
-  env)
-
-(defmacro with-handler-scope (name body)
-  ;; Normal fallthrough removes the binding in the shared evaluator. A
-  ;; throwing block also carries a local environment out of the handler.
-  `(b* (((mv result orac context) ,body))
-     (mv (eval_result-case result
-           :ev_throwing (change-ev_throwing result :env (remove_local_identifier result.env ,name))
-           :otherwise result)
-         orac context)))
 
 (defmacro with-scalar-return (val body)
   `(b* ((context (graph-access :write :local "return-0" ,val context))
@@ -797,14 +788,17 @@ labels each write with its field value from the updated record.</p>"
 ;; Instantiate the same list-length and resolved-type lemmas that discharge
 ;; guards in the sequential clique. Keep the graph versions local.
 (local
- (make-event
-  (b* ((defs (find-form-by-car 'defines *asl-interpreter-mutual-recursion-command*))
-       (events (cdr (member-eq '/// defs)))
-       (lemmas (collect-graph-guard-lemmas events))
-       (fns (acl2::strip-cadrs (keep-define-forms-in-list defs)))
-       (subst (pair-suffixed (append '(len-of-eval_expr_list resolved-p-of-resolve-ty) fns)
-                             '-graph)))
-    `(progn ,@(sublis subst lemmas)))))
+ (with-output
+   :evisc (:gag-mode (evisc-tuple 3 4 nil nil))
+   :off (event)
+   (make-event
+    (b* ((defs (find-form-by-car 'defines *asl-interpreter-mutual-recursion-command*))
+         (events (cdr (member-eq '/// defs)))
+         (lemmas (collect-graph-guard-lemmas events))
+         (fns (acl2::strip-cadrs (keep-define-forms-in-list defs)))
+         (subst (pair-suffixed (append '(len-of-eval_expr_list resolved-p-of-resolve-ty) fns)
+                               '-graph)))
+      `(progn ,@(sublis subst lemmas))))))
 
 (local (include-book "centaur/bitops/ihsext-basics" :dir :system))
 (local (include-book "arithmetic/top" :dir :system))
@@ -812,8 +806,10 @@ labels each write with its field value from the updated record.</p>"
 
 (local (in-theory (enable defer-call-reads-p)))
 
-(verify-guards eval_expr-graph-fn
-  :hints (("Goal" :do-not-induct t)))
+
+(with-output :off (event)
+  (verify-guards eval_expr-graph-fn
+    :hints (("Goal" :do-not-induct t))))
 
 (define eval_globals-graph ((env env-p) (decls ast-p) (context graph-context-p)
                             &key (orac 'orac))
