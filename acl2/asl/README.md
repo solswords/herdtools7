@@ -150,6 +150,16 @@ widths representable by Herd's machine-size type.
   saves the annotated template. The generated concurrent recursion is admitted
   with verified guards.
 
+In the shared interpreter, `graph-bind` saves a graph value in a `b*`
+binding. `graph-before` installs a context update before evaluating its
+body. In `(graph-after result update body)`, `result` names the semantic
+result of `body`, and `update` computes the returned graph context,
+including on throws and errors. Each marker disappears from the sequential
+evaluator. The `(:on-normal label)` form of `with-graph-composition`
+combines fragments on normal completion and forwards the failing premise’s
+fragment on a throw or error. [Interpreter annotations](interp.lisp) ·
+[Graph operations](concurrent-interp.lisp)
+
 ### Execution erasure
 
 Include `concurrent-erasure` for an unconditional rewrite theorem named

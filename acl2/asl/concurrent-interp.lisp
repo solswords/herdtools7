@@ -112,6 +112,10 @@ combines the two on exit. Inspect this field after top-level evaluation for the 
 expression-list and call handoff fields empty. The ID supply is shared across calls. Intermediate fragments and pending slots have the lifetimes
 described below.</p>")
 
+(define graph-set-fragment ((context graph-context-p) (fragment execution-fragment-p))
+  :returns (new-context graph-context-p)
+  (change-graph-context context :fragment fragment))
+
 (define graph-edges-to ((source natp) (label graph-label-p) (nodes graph-nodes-p))
   :returns (edges graph-edges-p)
   (if (atom nodes) nil
@@ -140,6 +144,12 @@ described below.</p>")
   :returns (context graph-context-p)
   (make-graph-context :scope :entry :fragment (make-execution-fragment)))
 
+(define graph-prepend-fragment ((prior execution-fragment-p) label (context graph-context-p))
+  :guard (or (null label) (graph-label-p label))
+  :returns (new-context graph-context-p)
+  (graph-set-fragment context
+    (compose-fragments prior label (graph-context->fragment context))))
+
 (define graph-access ((dir graph-direction-p) storage (name identifier-p) (val val-p)
                       (context graph-context-p))
   :returns (new-context graph-context-p)
@@ -153,8 +163,14 @@ described below.</p>")
                                                        (and (eq dir :write) :asldata)
                                                        leaf))))
 
-(defmacro with-graph-access (dir storage name val body)
-  `(let ((context (graph-access ,dir ,storage ,name ,val context))) ,body))
+;; Mark graph-only updates at the point where an interpreter rule performs them.
+;; The sequential template keeps only BODY.
+(defmacro graph-before (update body)
+  `(let ((context ,update)) ,body))
+
+(defmacro graph-after (result update body)
+  `(b* (((mv ,result orac context) ,body))
+     (mv ,result orac ,update)))
 
 (define graph-exception-access ((dir graph-direction-p) (value val-p) (context graph-context-p))
   :returns (new-context graph-context-p)
@@ -174,28 +190,29 @@ described below.</p>")
 (define graph-catch-binding ((name identifier-p) (value val-p) (context graph-context-p))
   :returns (new-context graph-context-p)
   (b* ((thrown (graph-context->fragment context))
-       (context (change-graph-context context :fragment (make-execution-fragment)))
+       (context (graph-set-fragment context (make-execution-fragment)))
        (context (graph-exception-access :read value context))
        (context (graph-access :write :local name value context)))
-    (change-graph-context context :fragment
-                          (compose-fragments thrown :aslpo (graph-context->fragment context)))))
+    (graph-prepend-fragment thrown :aslpo context)))
 
-(defmacro with-exception-handler (name value body)
-  `(b* ((incoming-slot (graph-context->exception-slot context))
-        (context ,(if name `(graph-catch-binding ,name ,value context)
-                    '(change-graph-context context :exception-slot nil)))
-        ((mv result orac context) (with-graph-composition :aslpo ,body))
-        (context (if (eval_result-case result
-                       :ev_throwing (not result.throwdata)
-                       :otherwise nil)
-                     (change-graph-context context :exception-slot incoming-slot)
-                   context)))
-     (mv result orac context)))
+(define graph-enter-handler (name (value val-p) (context graph-context-p))
+  :guard (or (not name) (identifier-p name))
+  :returns (new-context graph-context-p)
+  (if name (graph-catch-binding name value context)
+    (change-graph-context context :exception-slot nil)))
 
-(defmacro with-scalar-return (val body)
-  `(b* ((context (graph-access :write :local "return-0" ,val context))
-        (context (change-graph-context context :return-values (list ,val) :return-scope (graph-context->scope context))))
-     ,body))
+(define graph-leave-handler ((result eval_result-p) (incoming-slot acl2::maybe-natp)
+                             (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (if (eval_result-case result :ev_throwing (not result.throwdata) :otherwise nil)
+      (change-graph-context context :exception-slot incoming-slot)
+    (graph-context-fix context)))
+
+(define graph-scalar-return ((val val-p) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (let ((context (graph-access :write :local "return-0" val context)))
+    (change-graph-context context :return-values (list val)
+                          :return-scope (graph-context->scope context))))
 
 (define graph-collection-field-nodes ((dir graph-direction-p) (base identifier-p)
                                  (fields identifierlist-p) (operand val-p)
@@ -208,10 +225,9 @@ described below.</p>")
        ((when (not (eval_result-case lookup :ev_normal))) (graph-context-fix context))
        (value (ev_normal->res lookup))
        (prior (graph-context->fragment context))
-       (context (change-graph-context context :fragment (make-execution-fragment)))
+       (context (graph-set-fragment context (make-execution-fragment)))
        (context (graph-access dir :global (str::cat base "." field) value context))
-       (context (change-graph-context context :fragment
-                                      (compose-fragments prior nil (graph-context->fragment context)))))
+       (context (graph-prepend-fragment prior nil context)))
     (graph-collection-field-nodes dir base (cdr fields) operand context)))
 
 (define graph-collection-fields ((dir graph-direction-p) (base identifier-p)
@@ -221,11 +237,9 @@ described below.</p>")
 labels each write with its field value from the updated record.</p>"
   :returns (new-context graph-context-p)
   (b* ((prior (graph-context->fragment context))
-       (context (change-graph-context context :fragment (make-execution-fragment)))
+       (context (graph-set-fragment context (make-execution-fragment)))
        (context (graph-collection-field-nodes dir base fields operand context)))
-    (change-graph-context context :fragment
-                          (compose-fragments prior (and (eq dir :write) :asldata)
-                                             (graph-context->fragment context)))))
+    (graph-prepend-fragment prior (and (eq dir :write) :asldata) context)))
 
 ;; Each projection reads the underlying location again as recursion walks the
 ;; prepared target back to its storage. Its indices and slices are already values.
@@ -287,12 +301,11 @@ labels each write with its field value from the updated record.</p>"
         :prle_destructuring
         (b* (((unless (val-case rhs :v_array)) (graph-context-fix context))
              (prior (graph-context->fragment context))
-             (context (change-graph-context context :fragment (make-execution-fragment)))
+             (context (graph-set-fragment context (make-execution-fragment)))
              (context (graph-prepared-writes desc.elts (v_array->arr rhs) env
                                              (execution-fragment->outputs prior) context))
              (parts (graph-context->fragment context)))
-          (change-graph-context context :fragment
-                                (change-execution-fragment (compose-fragments prior nil parts)
+          (graph-set-fragment context (change-execution-fragment (compose-fragments prior nil parts)
                                                            :outputs (execution-fragment->outputs parts))))
         :otherwise (graph-context-fix context))))
   (define graph-prepared-writes ((targets prepared-lexpr-list-p) (values vallist-p)
@@ -304,30 +317,32 @@ labels each write with its field value from the updated record.</p>"
          ((unless (eval_result-case result :ev_normal)) (graph-context-fix context))
          (updated (ev_normal->res result))
          (prior (graph-context->fragment context))
-         (context (change-graph-context context :fragment (make-execution-fragment :outputs outputs)))
+         (context (graph-set-fragment context (make-execution-fragment :outputs outputs)))
          (context (graph-prepared-write (car targets) env updated (car values) context))
-         (context (change-graph-context context :fragment
-                                        (compose-fragments prior :aslpo (graph-context->fragment context)))))
+         (context (graph-prepend-fragment prior :aslpo context)))
       (graph-prepared-writes (cdr targets) (cdr values) updated outputs context)))
   :verify-guards nil
   ///
   (verify-guards graph-prepared-write))
 
-(defmacro with-prepared-write (target env updated val body)
-  `(b* ((preparation (graph-context->fragment context))
-        (context (change-graph-context context :fragment rhs-fragment))
-        (context (graph-prepared-write ,target ,env ,updated ,val context))
-        (context (change-graph-context context :fragment
-                                       (compose-fragments preparation :asldata
-                                                          (graph-context->fragment context)))))
-     ,body))
+(define graph-assign-prepared ((target prepared-lexpr-p) (env env-p) (updated env-p)
+                               (val val-p) (rhs execution-fragment-p) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (b* ((preparation (graph-context->fragment context))
+       (context (graph-prepared-write target env updated val (graph-set-fragment context rhs))))
+    (graph-prepend-fragment preparation :asldata context)))
 
 (defmacro with-graph-composition (label body)
-  `(b* ((prior (graph-context->fragment context))
-        (context (change-graph-context context :fragment (make-execution-fragment)))
-        ((mv result orac context) ,body))
-     (mv result orac (change-graph-context
-                 context :fragment (compose-fragments prior ,label (graph-context->fragment context))))))
+  ;; (:on-normal label) forwards the failing premise's fragment on abrupt exit.
+  (let* ((on-normal (and (consp label) (eq (car label) :on-normal)))
+         (edge (if on-normal (cadr label) label))
+         (combined `(graph-prepend-fragment prior ,edge context)))
+    `(b* ((prior (graph-context->fragment context))
+          (context (graph-set-fragment context (make-execution-fragment)))
+          ((mv result orac context) ,body))
+       (mv result orac ,(if on-normal
+                            `(if (eval_result-case result :ev_normal) ,combined context)
+                          combined)))))
 
 (defines graph-simple-expr
   (define graph-simple-expr ((x expr-p))
@@ -382,80 +397,57 @@ labels each write with its field value from the updated record.</p>"
                                (list (car nodes)))
             (graph-input-edges label sources (cdr nodes) targets))))
 
+(define graph-attach-inputs ((inputs execution-fragment-p) (label graph-label-p)
+                             (use-body-outputs booleanp) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (b* (((execution-fragment body) (graph-context->fragment context))
+       (combined (compose-fragments inputs nil body))
+       (edges (graph-input-edges label (execution-fragment->outputs inputs)
+                                 body.nodes (graph-causal-targets body.edges))))
+    (graph-set-fragment context
+      (change-execution-fragment combined
+        :outputs (if use-body-outputs body.outputs (execution-fragment->outputs combined))
+        :edges (append (execution-fragment->edges combined) edges)))))
+
 (defmacro with-loop-inputs (body)
   `(b* ((inputs (graph-context->fragment context))
-        (context (change-graph-context context :fragment (make-execution-fragment)))
-        ((mv result orac context) ,body)
-        ((execution-fragment loop-fragment) (graph-context->fragment context))
-        (combined (compose-fragments inputs nil loop-fragment))
-        (edges (graph-input-edges :asldata (execution-fragment->outputs inputs)
-                                  loop-fragment.nodes (graph-causal-targets loop-fragment.edges))))
-     (mv result orac
-         (change-graph-context context :fragment
-           (change-execution-fragment combined :outputs loop-fragment.outputs
-             :edges (append (execution-fragment->edges combined) edges))))))
+        (context (graph-set-fragment context (make-execution-fragment))))
+     (graph-after result (graph-attach-inputs inputs :asldata t context) ,body)))
+
+(define graph-branch ((simplep booleanp) test (value val-p) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (b* (((when simplep) (graph-context-fix context))
+       (id (graph-context->next-id context))
+       (branch (make-execution-fragment
+                :nodes (list (graph-node id :branch (graph-context->scope context) test value))
+                :outputs (list id))))
+    (change-graph-context context :next-id (+ 1 id)
+      :fragment (compose-fragments (graph-context->fragment context) :asldata branch))))
 
 (defmacro with-choice-graph (simple test value arm-output-p body)
-  `(b* ((simplep ,simple)
-        (guard (graph-context->fragment context))
-        (id (nfix (graph-context->next-id context)))
-        (context (if simplep context
-                   (change-graph-context context :next-id (+ 1 id)
-                     :fragment (compose-fragments guard :asldata
-                                 (make-execution-fragment
-                                  :nodes (list (graph-node id :branch (graph-context->scope context) ,test ,value))
-                                  :outputs (list id))))))
+  `(b* ((context (graph-branch ,simple ,test ,value context))
         (decision (graph-context->fragment context))
-        (context (change-graph-context context :fragment (make-execution-fragment)))
-        ((mv result orac context) ,body)
-        ((execution-fragment arm) (graph-context->fragment context))
-        (combined (compose-fragments decision nil arm))
-        (edges (graph-input-edges :aslctrl (execution-fragment->outputs decision) arm.nodes
-                                   (graph-causal-targets arm.edges))))
-     (mv result orac (change-graph-context context :fragment
-                       (change-execution-fragment combined
-                         :outputs (if (and ,arm-output-p arm.nodes) arm.outputs
-                                    (execution-fragment->outputs combined))
-                         :edges
-                         (append (execution-fragment->edges combined) edges))))))
+        (context (graph-set-fragment context (make-execution-fragment))))
+     (graph-after result (graph-attach-inputs decision :aslctrl
+                            (and ,arm-output-p (consp (execution-fragment->nodes
+                                                       (graph-context->fragment context))))
+                            context)
+       ,body)))
 
-(defmacro with-conversion-graph (body)
-  `(b* ((operand (graph-context->fragment context))
-        ((mv result orac context) (with-graph-composition :asldata ,body)))
-     (mv result orac (change-graph-context context :fragment
-                       (change-execution-fragment (graph-context->fragment context)
-                         :outputs (execution-fragment->outputs operand))))))
-
-(defmacro with-rule-composition (label outcome body)
-  ;; A short-circuit premise returns its configuration directly. Only the
-  ;; stated conclusion combines the premise graphs (ASLFormal, rule macros).
-  `(b* ((prior (graph-context->fragment context))
-        (context (change-graph-context context :fragment (make-execution-fragment)))
-        ((mv result orac context) ,body))
-     (mv result orac
-         (if (and (eval_result-case result :ev_normal)
-                  ,(if (eq outcome :continuing)
-                       '(control_flow_state-case (ev_normal->res result) :continuing)
-                     t))
-             (change-graph-context context :fragment
-                                   (compose-fragments prior ,label (graph-context->fragment context)))
-           context))))
-
-(acl2::def-b*-binder graph-order
-  :decls ((declare (ignore acl2::args)))
-  :body (if (cdr acl2::forms)
-            `(with-rule-composition ,@acl2::forms ,acl2::rest-expr)
-          `(with-graph-composition ,(car acl2::forms) ,acl2::rest-expr)))
+(define graph-restore-outputs ((operand execution-fragment-p) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (graph-set-fragment context
+    (change-execution-fragment (graph-context->fragment context)
+      :outputs (execution-fragment->outputs operand))))
 
 (define graph-for-step ((name identifier-p) (old integerp) (new integerp)
                         (context graph-context-p))
   :returns (new-context graph-context-p)
   (b* ((body (graph-context->fragment context))
-       (context (change-graph-context context :fragment (make-execution-fragment)))
+       (context (graph-set-fragment context (make-execution-fragment)))
        (context (graph-access :read :local name (v_int old) context))
        (context (graph-access :write :local name (v_int new) context)))
-    (change-graph-context context :fragment
-                          (compose-fragments body :aslpo (graph-context->fragment context)))))
+    (graph-prepend-fragment body :aslpo context)))
 
 (define return-slot-name ((index natp))
   :returns (name identifier-p :hints (("Goal" :in-theory (enable identifier-p))))
@@ -474,34 +466,20 @@ labels each write with its field value from the updated record.</p>"
   :returns (new-context graph-context-p)
   (b* (((graph-context c) context)
        ((unless (consp c.return-values)) (graph-context-fix context))
-       (context (change-graph-context context :fragment (make-execution-fragment)))
+       (context (graph-set-fragment context (make-execution-fragment)))
        (context (read-return-slots c.return-values 0 c.return-scope context)))
     (change-graph-context context :return-values nil :return-scope nil
                           :fragment (compose-fragments c.fragment :aslpo
                                                        (graph-context->fragment context)))))
-
-(defmacro with-consumed-return (body)
-  `(with-graph-composition nil
-     (b* (((mv result orac context) ,body))
-       (mv result orac (consume-return context)))))
-
-(defmacro with-call-result (defer body)
-  `(b* (((mv result orac context) ,body))
-     (mv result orac (if ,defer context (consume-return context)))))
-
-(defmacro with-empty-parts (body)
-  `(let ((context (change-graph-context context :parts nil))) ,body))
 
 (define bind-formal-graphs ((names identifierlist-p) (values vallist-p)
                             (parts fragment-list-p) (context graph-context-p))
   :returns (new-context graph-context-p)
   (b* (((unless (and (consp names) (consp values))) (graph-context-fix context))
        (prior (graph-context->fragment context))
-       (context (change-graph-context context :fragment
-                                      (if (consp parts) (car parts) (make-execution-fragment))))
+       (context (graph-set-fragment context (if (consp parts) (car parts) (make-execution-fragment))))
        (context (graph-access :write :local (car names) (car values) context))
-       (context (change-graph-context context :fragment
-                                      (compose-fragments prior :aslpo (graph-context->fragment context)))))
+       (context (graph-prepend-fragment prior :aslpo context)))
     (bind-formal-graphs (cdr names) (cdr values) (cdr parts) context)))
 
 (define return-slot-names ((values vallist-p) (index natp))
@@ -509,17 +487,12 @@ labels each write with its field value from the updated record.</p>"
   (if (atom values) nil
     (cons (return-slot-name index) (return-slot-names (cdr values) (+ 1 (nfix index))))))
 
-(defmacro with-tuple-return (values body)
-  `(b* ((parts (graph-context->parts context))
-        (context (change-graph-context context :fragment (make-execution-fragment)))
-        (context (bind-formal-graphs (return-slot-names ,values 0) ,values parts context))
-        (context (change-graph-context context :return-values ,values
-                                       :return-scope (graph-context->scope context))))
-     ,body))
-
-(defmacro with-declaration-writes (names values body)
-  `(with-graph-composition :asldata
-     (b* ((context (bind-formal-graphs ,names ,values nil context))) ,body)))
+(define graph-tuple-return ((values vallist-p) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (b* ((parts (graph-context->parts context))
+       (context (graph-set-fragment context (make-execution-fragment)))
+       (context (bind-formal-graphs (return-slot-names values 0) values parts context)))
+    (change-graph-context context :return-values values :return-scope (graph-context->scope context))))
 
 (define simple-tuple-targets-p ((elts lexprlist-p))
   (or (atom elts)
@@ -541,47 +514,37 @@ labels each write with its field value from the updated record.</p>"
        (context
         (if (lexpr_desc-case target :le_var)
             (b* ((prior (graph-context->fragment context))
-                 (context (change-graph-context context :fragment (make-execution-fragment)))
+                 (context (graph-set-fragment context (make-execution-fragment)))
                  (context (read-return-slots (list (car slots)) (if singlep 0 index) scope context))
                  (name (le_var->name target))
                  (storage (if (env_result-case (env-find name env) :lk_local) :local :global))
                  (context (graph-access :write storage name (car values) context)))
-              (change-graph-context context :fragment
-                                    (compose-fragments prior :aslpo (graph-context->fragment context))))
+              (graph-prepend-fragment prior :aslpo context))
           context)))
     (write-call-components (cdr targets) (cdr values) (if singlep slots (cdr slots))
                            singlep (+ 1 (nfix index)) scope env context)))
 
-(defmacro with-assignment-graph (deferred target value env body)
-  ;; Simple variable/discard targets have no preparatory evaluation effects.
-  ;; For a deferred call replace the ordinary l-value instrumentation with the
-  ;; slot read and write for each selected position, after semantic success.
-  `(b* ((before context)
-        ((mv result orac context) ,body)
-        ((unless (and ,deferred (consp (graph-context->return-values before))
-                      (eval_result-case result :ev_normal)
-                      (val-case ,value :v_array)))
-         (mv result orac context))
-        (slots (graph-context->return-values before))
-        (context (write-call-components
-                  (le_destructuring->elts (lexpr->desc ,target)) (v_array->arr ,value)
-                  slots (atom (cdr slots)) 0 (graph-context->return-scope before) ,env before)))
-     (mv result orac (change-graph-context context :return-values nil :return-scope nil))))
+(define graph-finish-assignment ((deferred booleanp) (target lexpr-p) (value val-p)
+                                 (env env-p) (result stmt_eval_result-p)
+                                 (before graph-context-p) (after graph-context-p))
+  :guard (implies deferred (lexpr_desc-case (lexpr->desc target) :le_destructuring))
+  :returns (new-context graph-context-p)
+  ;; For a deferred call, replace the ordinary l-value graph with paired slot
+  ;; reads and writes for the selected components after semantic success.
+  (b* ((slots (graph-context->return-values before))
+       ((unless (and deferred (consp slots) (eval_result-case result :ev_normal)
+                     (val-case value :v_array))) (graph-context-fix after))
+       (context (write-call-components
+                 (le_destructuring->elts (lexpr->desc target)) (v_array->arr value)
+                 slots (atom (cdr slots)) 0 (graph-context->return-scope before) env before)))
+    (change-graph-context context :return-values nil :return-scope nil)))
 
-(defmacro with-formal-graphs (names values pnames params body)
-  `(b* ((context (bind-formal-graphs ,names ,values call-arguments context))
-        (context (bind-formal-graphs ,pnames ,params call-parameters context)))
-     (with-graph-composition :aslpo ,body)))
-
-(defmacro with-graph-call (name body)
-  `(b* ((caller (graph-context->scope context))
-        (call-arguments (graph-context->arguments context))
-        (call-parameters (graph-context->parameters context))
-        (id (nfix (graph-context->next-id context)))
-        (context (change-graph-context context :next-id (+ 1 id) :scope (graph-call-scope ,name id)
-                                       :exception-slot nil :return-values nil :return-scope nil :arguments nil :parameters nil))
-        ((mv result orac context) ,body))
-     (mv result orac (change-graph-context context :scope caller))))
+(define graph-enter-call ((name identifier-p) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (let ((id (graph-context->next-id context)))
+    (change-graph-context context :next-id (+ 1 id) :scope (graph-call-scope name id)
+                          :exception-slot nil :return-values nil :return-scope nil
+                          :arguments nil :parameters nil)))
 
 (defmacro evo_normal-graph (arg)
   `(mv (ev_normal ,arg) orac context))
@@ -702,16 +665,12 @@ labels each write with its field value from the updated record.</p>"
   (if (atom parts) (make-execution-fragment)
     (compose-fragments (car parts) nil (parallel-actuals (cdr parts)))))
 
-(defmacro with-primitive-actuals (body)
-  `(b* ((inputs (parallel-actuals (append call-parameters call-arguments)))
-        (context (change-graph-context
-                  context :fragment (compose-fragments (graph-context->fragment context) nil inputs)))
-        ((mv result orac context) ,body)
-        ((unless (eval_result-case result :ev_normal)) (mv result orac context))
-        (values (func_result->vals (ev_normal->res result)))
-        ((unless (consp values)) (mv result orac context)))
-     ;; The supported native functions and raw reads each return one value.
-     (with-scalar-return (car values) (mv result orac context))))
+(define graph-primitive-inputs ((params fragment-list-p) (args fragment-list-p)
+                                (context graph-context-p))
+  :returns (new-context graph-context-p)
+  (graph-set-fragment context
+    (compose-fragments (graph-context->fragment context) nil
+                       (parallel-actuals (append params args)))))
 
 (define graph-node-ids ((nodes graph-nodes-p))
   :returns (ids acl2::nat-listp)
@@ -726,9 +685,7 @@ labels each write with its field value from the updated record.</p>"
   (b* (((unless (member-equal name '("read_memory" "write_memory"))) (graph-context-fix after))
        (data (graph-memory-data name params args res))
        ((unless (and data (consp args) (val-case (car args) :v_bitvector))) (graph-context-fix after))
-       (inputs (parallel-actuals (append call-parameters call-arguments)))
-       (context (change-graph-context before :fragment
-                  (compose-fragments (graph-context->fragment before) nil inputs)))
+       (context (graph-primitive-inputs call-parameters call-arguments before))
        (readp (equal name "read_memory"))
        (context (graph-memory-access readp (car args) data context))
        (context (if (consp call-arguments)
@@ -736,32 +693,20 @@ labels each write with its field value from the updated record.</p>"
                       (append (graph-node-ids (execution-fragment->nodes (car call-arguments)))
                               (graph-context->address-ports context)))
                   context)))
-    (if readp (with-scalar-return data context) context)))
+    (if readp (graph-scalar-return data context) context)))
 
-(defmacro with-graph-memory (name params args env body)
-  (declare (ignore env))
-  ;; A completed access replaces the body's internal graph. Its semantic
-  ;; outputs, including the advanced oracle, come directly from the body.
-  `(b* ((before context)
-        ((mv res orac context) ,body))
-     (mv res orac (graph-memory-call-context ,name ,params ,args res
-                    call-parameters call-arguments before context))))
-
-;; Bound the fragment seen by each expression/statement rule. Subprogram
-;; entry also allocates a scope for direct calls through the public interface.
+;; Establish the default fragment boundary for expression, statement, and call
+;; rules, and translate graph-only bindings into ordinary b* bindings.
 (defun wrap-graph-evaluator-bodies (form)
   (declare (xargs :mode :program))
   (case-match form
     ((('graph-bind name val) . rest)
      (cons (list name val) (wrap-graph-evaluator-bodies rest)))
-    (('define 'eval_subprogram . rest)
-     (append '(define eval_subprogram) (butlast rest 1)
-             (list (list 'with-graph-composition nil (list 'with-graph-call 'name (car (last rest)))))))
     (('define fn . rest)
      (if (member-eq fn '(eval_expr eval_stmt eval_call))
        (append (list 'define fn) (butlast rest 1)
              (list (append (if (eq fn 'eval_expr)
-                               '(with-rule-composition nil :normal)
+                               '(with-graph-composition (:on-normal nil))
                              '(with-graph-composition nil))
                            (list (wrap-graph-evaluator-bodies (car (last rest)))))))
        (cons 'define (wrap-graph-evaluator-bodies (cdr form)))))
@@ -852,4 +797,6 @@ records a write of the initialized value.</p>"
        ((evo-graph env) initialized)
        ((evo-graph main) (find_main tenv)))
     (with-graph-composition :aslpo
-      (with-consumed-return (eval_subprogram-graph env main nil nil :clk *main-initial-clock*)))))
+      (with-graph-composition nil
+        (graph-after result (consume-return context)
+          (eval_subprogram-graph env main nil nil :clk *main-initial-clock*))))))

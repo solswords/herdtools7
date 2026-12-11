@@ -1359,14 +1359,12 @@ return an error."
         ((eq (car x) 'quote) x)
         ;; Graph-only b* bindings disappear from the sequential clique.
         ((and (consp (car x))
-              (or (eq (caar x) 'graph-bind) (equal (caar x) '(graph-order))))
+              (eq (caar x) 'graph-bind))
          (erase-graph-annotations (cdr x)))
-        ((member-eq (car x) '(with-assignment-graph with-declaration-writes
-                              with-tuple-return with-call-result with-formal-graphs
-                              with-exception-handler
-                              with-primitive-actuals with-empty-parts
-                              with-loop-inputs with-choice-graph with-conversion-graph with-graph-access with-rule-composition with-graph-composition
-                              with-graph-memory with-consumed-return with-scalar-return with-prepared-write))
+        ((member-eq (car x) '(graph-before graph-after
+                              with-loop-inputs
+                              with-choice-graph
+                              with-graph-composition))
          (erase-graph-annotations (car (last x))))
         (t (cons (erase-graph-annotations (car x))
                  (erase-graph-annotations (cdr x))))))
@@ -1712,17 +1710,17 @@ be updated since expressions can include function calls."
            :e_literal (evo_normal (expr_result (v_of_literal desc.val) env)) ;; SemanticsRule.ELit
            :e_var (b* ((look (env-find desc.name env)))
                     (env_result-case look ;; SemanticsRule.EVar
-                      :lk_local (with-graph-access :read :local desc.name look.val
+                      :lk_local (graph-before (graph-access :read :local desc.name look.val context)
                                   (evo_normal (expr_result look.val env)))
-                      :lk_global (with-graph-access :read :global desc.name look.val
+                      :lk_global (graph-before (graph-access :read :global desc.name look.val context)
                                   (evo_normal (expr_result look.val env)))
                       :lk_notfound (evo_error "Variable not found"
                                               desc (list (list pos
                                                                (local-env->storage (env->local env))
                                                                (global-env->storage (env->global env)))))))
            :e_pattern (b* (((evoo (expr_result v1)) (eval_expr env desc.expr))
-                           ((graph-order) :asldata :normal)
-                           ((evoo val) (eval_pattern_matcher v1.env v1.val desc.pattern)))
+                           ((evoo val) (with-graph-composition (:on-normal :asldata)
+                                         (eval_pattern_matcher v1.env v1.val desc.pattern))))
                         (evo_normal (expr_result val v1.env)))
            :e_unop ;; anna
            (b* (((evoo (expr_result v)) (eval_expr env desc.arg))
@@ -1862,7 +1860,10 @@ be updated since expressions can include function calls."
              (evo_normal (expr_result val env)))
            :e_atc ;;anna
            (b* (((evoo (expr_result v)) (eval_expr env desc.expr))
-                ((evoo b) (with-conversion-graph (is_val_of_type v.env v.val desc.type))))
+                (graph-bind operand (graph-context->fragment context))
+                ((evoo b) (graph-after result (graph-restore-outputs operand context)
+                            (with-graph-composition :asldata
+                              (is_val_of_type v.env v.val desc.type)))))
              (if b (evo_normal v) (evo_error "DE_TAF: " desc (list pos))))
            )))
 
@@ -2114,12 +2115,12 @@ from the evaluations."
        :returns (mv (res exprlist_eval_result-p) new-orac)
        :measure (nats-measure clk 0 (exprlist-count e) 0)
        (b* (((when (atom e))
-             (with-empty-parts (evo_normal (exprlist_result nil env))))
+             (graph-before (change-graph-context context :parts nil) (evo_normal (exprlist_result nil env))))
             (graph-bind prior (graph-context->fragment context))
-            (graph-bind context (change-graph-context context :fragment (make-execution-fragment)))
+            (graph-bind context (graph-set-fragment context (make-execution-fragment)))
             ((evoo (expr_result first)) (eval_expr env (car e)))
             (graph-bind head (graph-context->fragment context))
-            (graph-bind context (change-graph-context context :fragment (compose-fragments prior nil head)))
+            (graph-bind context (graph-set-fragment context (compose-fragments prior nil head)))
             (env first.env)
             ((evoo (exprlist_result rest)) (eval_expr_list env (cdr e)))
             (graph-bind context (change-graph-context context :parts (cons head (graph-context->parts context)))))
@@ -2156,7 +2157,7 @@ local scope from the environment."
             ((when (zp clk))
              (evo_error "DE_LE: Recursion limit ran out" (identifier-fix name) (list (posn-fix pos))))
             ((evbind sub-res)
-             (with-call-result deferred
+             (graph-after result (if deferred context (consume-return context))
                (eval_subprogram sub-env name vparams.val vargs.val :clk (1- clk)))))
          (eval_result-case sub-res
            :ev_normal (b* (((func_result subprog-eval) sub-res.res)
@@ -2198,58 +2199,68 @@ see the local environment in any returned object.</p>
 @(def eval_subprogram-fn)"
        :measure (nats-measure clk 1 0 0)
        :returns (mv (res func_eval_result-p) new-orac)
-       (b* ((look (assoc-equal (identifier-fix name)
-                               (static_env_global->subprograms
-                                (global-env->static
-                                 (env->global env)))))
-            (vparams (vallist-fix vparams))
-            (vargs (vallist-fix vargs))
-            ((unless look)
-             (evo_error "DE_NEP: No entry point. Subprogam not found" (identifier-fix name) nil))
-            ((func f) (func-ses->fn (cdr look)))
-            ;; ((unless (subprogram_body-case f.body :sb_asl))
-            ;;  (evo_error "Primitive subfunctions not supported" name))
+       (with-graph-composition nil
+         (b* ((graph-bind caller (graph-context->scope context))
+              (graph-bind call-arguments (graph-context->arguments context))
+              (graph-bind call-parameters (graph-context->parameters context))
+              (graph-bind context (graph-enter-call name context)))
+           (graph-after result (change-graph-context context :scope caller)
+             (b* ((look (assoc-equal (identifier-fix name)
+                                     (static_env_global->subprograms
+                                      (global-env->static
+                                       (env->global env)))))
+                  (vparams (vallist-fix vparams))
+                  (vargs (vallist-fix vargs))
+                  ((unless look)
+                   (evo_error "DE_NEP: No entry point. Subprogam not found" (identifier-fix name) nil))
+                  ((func f) (func-ses->fn (cdr look)))
+                  ;; ((unless (subprogram_body-case f.body :sb_asl))
+                  ;;  (evo_error "Primitive subfunctions not supported" name))
 
-            ((unless (and (eql (len vparams) (len f.parameters))
-                          (eql (len vargs) (len f.args))))
-             (evo_error "Bad arity" (cons (identifier-fix name)
-                                          (if (eql (len vparams) (len f.parameters))
-                                              (list (len vargs) (len f.args))
-                                            (list (len vparams) (len f.parameters))))
-                        (list (identifier-fix name) vparams vargs)))
+                  ((unless (and (eql (len vparams) (len f.parameters))
+                                (eql (len vargs) (len f.args))))
+                   (evo_error "Bad arity" (cons (identifier-fix name)
+                                                (if (eql (len vparams) (len f.parameters))
+                                                    (list (len vargs) (len f.args))
+                                                  (list (len vparams) (len f.parameters))))
+                              (list (identifier-fix name) vparams vargs)))
 
-            ;; probably redundant but in the document
-            (env1 (change-env env :local (empty-local-env)))
-            ((evoo limit) (eval_limit env1 f.recurse_limit))
-            ((evo &) (check_recurse_limit env1 name limit)))
-         (with-graph-memory name vparams vargs env
-          (subprogram_body-case f.body
-           :sb_asl (b* ((arg-names (typed_identifierlist->names f.args))
-                        (param-names (maybe-typed_identifierlist->names f.parameters))
-                        (env2 (declare_local_identifiers env1 arg-names vargs))
-                        (env3 (declare_local_identifiers env2 param-names vparams))
-                        ((evbind bodyres) (with-formal-graphs arg-names vargs param-names vparams
-                                             (eval_stmt env3 f.body.stmt))))
+                  ;; probably redundant but in the document
+                  (env1 (change-env env :local (empty-local-env)))
+                  ((evoo limit) (eval_limit env1 f.recurse_limit))
+                  ((evo &) (check_recurse_limit env1 name limit))
+                  (graph-bind before context))
+               (graph-after result (graph-memory-call-context
+                                     name vparams vargs result call-parameters call-arguments before context)
+                (subprogram_body-case f.body
+                 :sb_asl (b* ((arg-names (typed_identifierlist->names f.args))
+                              (param-names (maybe-typed_identifierlist->names f.parameters))
+                              (env2 (declare_local_identifiers env1 arg-names vargs))
+                              (env3 (declare_local_identifiers env2 param-names vparams))
+                              (graph-bind context (bind-formal-graphs arg-names vargs call-arguments context))
+                              (graph-bind context (bind-formal-graphs param-names vparams call-parameters context))
+                              ((evbind bodyres) (with-graph-composition :aslpo (eval_stmt env3 f.body.stmt))))
 ;;; NOTE: To strictly comply with the ASL reference manual
 ;;; we should leave the throwing env alone. But it gets
 ;;; stripped out by env-pop-stack in eval_call, and it's
 ;;; convenient for reasoning to be able to prove what a
 ;;; throwing result equals without including the entire
 ;;; local environment.
-                     (eval_result-case bodyres
-                       :ev_normal (let ((bodyres bodyres.res))
-                                    (control_flow_state-case bodyres
-                                      :returning (evo_normal (func_result bodyres.vals bodyres.env))
-                                      :continuing (evo_normal (func_result nil (env->global bodyres.env)))))
-                       :ev_error (evo-return (change-ev_error bodyres :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))
-                       :ev_throwing (evo-return (change-ev_throwing bodyres
-                                                                    :env
-                                                                    (change-env bodyres.env :local (empty-local-env))
-                                                                    :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))))
-           :sb_primitive (with-primitive-actuals
-                          (b* (((evo primres) (eval_primitive name vparams vargs)))
-                           (evo_normal (func_result primres (env->global env)))))))))
-
+                           (eval_result-case bodyres
+                             :ev_normal (let ((bodyres bodyres.res))
+                                          (control_flow_state-case bodyres
+                                            :returning (evo_normal (func_result bodyres.vals bodyres.env))
+                                            :continuing (evo_normal (func_result nil (env->global bodyres.env)))))
+                             :ev_error (evo-return (change-ev_error bodyres :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))
+                             :ev_throwing (evo-return (change-ev_throwing bodyres
+                                                                          :env
+                                                                          (change-env bodyres.env :local (empty-local-env))
+                                                                          :backtrace (cons (list (identifier-fix name) vparams vargs) bodyres.backtrace)))))
+                 :sb_primitive
+                 (b* ((graph-bind context (graph-primitive-inputs call-parameters call-arguments context))
+                      ((evo primres) (eval_primitive name vparams vargs))
+                      (graph-bind context (if (consp primres) (graph-scalar-return (car primres) context) context)))
+                   (evo_normal (func_result primres (env->global env)))))))))))
 
      (define prepare_lexpr ((env env-p) (lx lexpr-p)
                             &key ((clk natp) 'clk) (orac 'orac))
@@ -2312,9 +2323,9 @@ pattern for assigning @('<base>.<field>') is:</p>
            :le_discard (evo_normal (env-fix env))
            :le_var (b* ((envres (env-assign lx.name v env)))
                      (env_result-case envres
-                       :lk_local (with-graph-access :write :local lx.name v
+                       :lk_local (graph-before (graph-access :write :local lx.name v context)
                                    (evo_normal envres.val))
-                       :lk_global (with-graph-access :write :global lx.name v
+                       :lk_global (graph-before (graph-access :write :global lx.name v context)
                                    (evo_normal envres.val))
                        :lk_notfound (evo_error "assign to undeclared variable" lx (list pos))))
            :le_slice (b* ((rbase (expr_of_lexpr lx.base))
@@ -2422,13 +2433,14 @@ global) environment."
                 ((evoo (expr_result v)) (eval_expr env s.expr)))
              (local_decl_item-case s.item
                :ldi_var (b* ((env (declare_local_identifier v.env s.item.name v.val)))
-                          (with-graph-access :write :local s.item.name v.val
+                          (graph-before (graph-access :write :local s.item.name v.val context)
                             (evo_normal (continuing env))))
                :ldi_tuple (val-case v.val
                             :v_array (if (eql (len v.val.arr) (len s.item.names))
                                          (b* ((env (declare_local_identifiers v.env s.item.names v.val.arr)))
-                                           (with-declaration-writes s.item.names v.val.arr
-                                             (evo_normal (continuing env))))
+                                           (with-graph-composition :asldata
+                                             (graph-before (bind-formal-graphs s.item.names v.val.arr nil context)
+                                               (evo_normal (continuing env)))))
                                        (evo_error "tuple length mismatch" s (list pos)))
                             :otherwise (evo_error "local declaration type mismatch" s (list pos)))))
            :s_assign
@@ -2436,16 +2448,17 @@ global) environment."
                          (global-env->static (env->global env))))
                 (graph-bind deferred (defer-call-reads-p s.lexpr s.expr))
                 (graph-bind context (change-graph-context context :defer-reads deferred))
-                ((evoo (expr_result v)) (eval_expr env s.expr)))
-             (with-assignment-graph deferred s.lexpr v.val v.env
+                ((evoo (expr_result v)) (eval_expr env s.expr))
+                (graph-bind before context))
+             (graph-after result (graph-finish-assignment deferred s.lexpr v.val v.env result before context)
               (if olderp
                  (b* (((evoo new-env) (with-graph-composition :asldata (eval_lexpr v.env s.lexpr v.val))))
                    (evo_normal (continuing new-env)))
                (b* ((graph-bind rhs-fragment (graph-context->fragment context))
-                    (graph-bind context (change-graph-context context :fragment (make-execution-fragment)))
+                    (graph-bind context (graph-set-fragment context (make-execution-fragment)))
                     ((evoo target) (prepare_lexpr v.env s.lexpr))
                     ((evo new-env) (assign-prepared-lexpr v.env target v.val)))
-                 (with-prepared-write target v.env new-env v.val
+                 (graph-before (graph-assign-prepared target v.env new-env v.val rhs-fragment context)
                    (evo_normal (continuing new-env)))))))
            :s_call (b* (((call c) s.call)
                         ((evoo (exprlist_result cres)) (eval_call c.name env c.params c.args pos)))
@@ -2467,10 +2480,10 @@ global) environment."
                          ;; function may return either N values or 1, depending on the form
                          ;; of return statement that it reached.
                          (b* (((evoo (exprlist_result xr)) (eval_expr_list env x.exprs)))
-                           (with-tuple-return xr.val
+                           (graph-before (graph-tuple-return xr.val context)
                              (evo_normal (returning (list (v_array xr.val)) (env->global xr.env)))))
                          :otherwise (b* (((evoo (expr_result xr)) (eval_expr env s.expr)))
-                                      (with-scalar-return xr.val
+                                      (graph-before (graph-scalar-return xr.val context)
                                         (evo_normal (returning (list xr.val) (env->global xr.env)))))))
 
            :s_cond (b* (((evoo (expr_result test)) (eval_expr env s.test))
@@ -2552,24 +2565,24 @@ otherwise block from a try statement apply and calls the appropriate block."
                               0)
        (b* (((throwdata throw))
             (catcher? (find_catcher (global-env->static (env->global env)) throw.ty catchers))
-            ((unless catcher?)
-             (b* (((unless otherwise)
-                   (evo_throwing (throwdata-fix throw) env backtrace))
-                  ((evbind blkres) (with-exception-handler nil throw.val (eval_block env otherwise))))
-               (evo-return (rethrow_implicit throw blkres backtrace))))
-            ((catcher c) catcher?)
-            ((unless c.name)
-             (b* (((evbind blkres) (with-exception-handler nil throw.val (eval_block env c.stmt))))
-               (evo-return (rethrow_implicit throw blkres backtrace))))
-            (env2 (declare_local_identifier env c.name throw.val))
-            ((evbind-nonrec blkres)
-             (b* (((evs blkenv) (with-exception-handler c.name throw.val (eval_block env2 c.stmt)))
-                  (env3 (remove_local_identifier blkenv c.name)))
-               (evo_normal (continuing env3))))
-            ;; A throwing handler also carries a local environment out of its scope.
-            (blkres (eval_result-case blkres
-                      :ev_throwing (change-ev_throwing blkres :env (remove_local_identifier blkres.env c.name))
-                      :otherwise blkres)))
+            ((unless (or catcher? otherwise))
+             (evo_throwing (throwdata-fix throw) env backtrace))
+            (name (and catcher? (catcher->name catcher?)))
+            (stmt (if catcher? (catcher->stmt catcher?) otherwise))
+            (env2 (if name (declare_local_identifier env name throw.val) env))
+            (graph-bind incoming-slot (graph-context->exception-slot context))
+            (graph-bind context (graph-enter-handler name throw.val context))
+            ((evbind blkres)
+             (graph-after result (graph-leave-handler result incoming-slot context)
+               (with-graph-composition :aslpo (eval_block env2 stmt))))
+            (blkres
+             (if (not name) blkres
+               (eval_result-case blkres
+                 :ev_normal (control_flow_state-case blkres.res
+                              :continuing (ev_normal (continuing (remove_local_identifier blkres.res.env name)))
+                              :returning blkres)
+                 :ev_throwing (change-ev_throwing blkres :env (remove_local_identifier blkres.env name))
+                 :otherwise blkres))))
          (evo-return (rethrow_implicit throw blkres backtrace))))
 
 
