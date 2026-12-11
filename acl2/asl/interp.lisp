@@ -1363,7 +1363,7 @@ return an error."
          (erase-graph-annotations (cdr x)))
         ((member-eq (car x) '(with-assignment-graph with-declaration-writes
                               with-tuple-return with-call-result with-formal-graphs
-                              with-exception-handler with-remaining-checks
+                              with-exception-handler
                               with-primitive-actuals with-empty-parts
                               with-loop-inputs with-choice-graph with-conversion-graph with-graph-access with-rule-composition with-graph-composition
                               with-graph-memory with-consumed-return with-scalar-return with-prepared-write))
@@ -2078,10 +2078,8 @@ evaluation of @('e_arbitrary') expressions."
            (evo_normal (v_bool nil))
          (b* (((evoo v1) (eval_pattern env val (car p))))
            (val-case v1
-             :v_bool (if v1.val
-                         (with-remaining-checks (eval_pattern_list env val (cdr p))
-                           (evo_normal v1))
-                       (evtailcall (eval_pattern_list env val (cdr p))))
+             :v_bool (b* (((evoo rest) (eval_pattern_list env val (cdr p))))
+                       (evo_normal (if v1.val v1 rest)))
              :otherwise (evo_error "Bad result type from eval_pattern" v1 (list (pattern->pos_start (car p))))))))
 
      (define eval_pattern_matcher ((env env-p)
@@ -2740,12 +2738,8 @@ within this statement will then disappear after the statement is completed."
          (b* ((v (car vals))
               (ty (car types))
               ((evoo first-ok) (is_val_of_type env v ty))
-              ((unless first-ok)
-               (with-remaining-checks (is_val_of_type_tuple env (cdr vals) (cdr types))
-                 (evo_normal nil)))
-              ((evoo rest_ok) (is_val_of_type_tuple env (cdr vals) (cdr types)))
-              )
-           (evo_normal rest_ok))))
+              ((evoo rest-ok) (is_val_of_type_tuple env (cdr vals) (cdr types))))
+           (evo_normal (and first-ok rest-ok)))))
 
 
 
@@ -2762,10 +2756,8 @@ within this statement will then disappear after the statement is completed."
            (int_constraint-case constr
              :constraint_exact (b* (((evoo (expr_result c)) (eval_expr env constr.val)))
                                  (val-case c.val
-                                   :v_int (if (equal c.val.val i)
-                                              (with-remaining-checks (check_int_constraints env i (cdr constrs))
-                                                (evo_normal t))
-                                            (evtailcall (check_int_constraints env i (cdr constrs))))
+                                   :v_int (b* (((evoo rest) (check_int_constraints env i (cdr constrs))))
+                                            (evo_normal (or (equal c.val.val i) rest)))
                                    :otherwise (evo_error "Constraint_exact evaluated to unexpected type"
                                                          constr (list (expr->pos_start constr.val)))))
              :constraint_range (b* (((evoo (expr_result from)) (eval_expr env constr.from))
@@ -2773,11 +2765,9 @@ within this statement will then disappear after the statement is completed."
                                  (fty::multicase
                                    ((val-case from.val)
                                     (val-case to.val))
-                                   ((:v_int :v_int) (if (and (<= from.val.val i)
-                                                             (<= i to.val.val))
-                                                        (with-remaining-checks (check_int_constraints env i (cdr constrs))
-                                                          (evo_normal t))
-                                                      (evtailcall (check_int_constraints env i (cdr constrs)))))
+                                   ((:v_int :v_int)
+                                    (b* (((evoo rest) (check_int_constraints env i (cdr constrs))))
+                                      (evo_normal (or (and (<= from.val.val i) (<= i to.val.val)) rest))))
                                    (- (evo_error "Constraint_range evaluated to unexpected type" constr (list (expr->pos_start constr.from))))))
              ))))
 

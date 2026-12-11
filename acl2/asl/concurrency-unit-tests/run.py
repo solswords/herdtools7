@@ -213,9 +213,13 @@ def herd_aggregate(text):
     return value
 
 
-def herd_result(binary, source, output=None, *, concrete=False, reads=(), arbitrary=()):
+def herd_result(binary, source, output=None, *, concrete=False, reads=(), arbitrary=(), oracle=None):
     command = [binary, "--raw-records"]
-    if concrete:
+    if oracle is not None:
+        command.append("--acl2-oracle")
+        for word in oracle:
+            command.extend(["--oracle-word", str(word)])
+    elif concrete:
         command.append("--concrete")
         for value in reads:
             command.extend(["--read", str(value)])
@@ -322,7 +326,7 @@ def replay_expression(expr, symbols):
 def herd_graph(lines, reads, bindings=None, *, concrete=False):
     g = Graph()
     records = [line.split("\t") for line in lines]
-    supplied = iter(reads)
+    supplied = iter(reads or ())
     symbols = dict(bindings or {})
     memory = {}
     for record in records:
@@ -336,7 +340,7 @@ def herd_graph(lines, reads, bindings=None, *, concrete=False):
         width = int(size)
         if width not in (8, 16, 32, 64, 128) or len(addr) != 64:
             raise ValueError(f"invalid raw memory size or address: {record}")
-        if d == "R":
+        if d == "R" and reads is not None:
             expected = next(supplied, None)
             if expected is None or not 0 <= expected < (1 << width):
                 raise InconsistentCandidate("missing or out-of-range concrete read")
@@ -426,7 +430,7 @@ def lisp_string(path):
 
 def acl_result(args, source, tmp, reads, oracle=None):
     ast = tmp / "ast.lsp"
-    command = [args.aslref, "--print-lisp", "--no-exec", "--primitives",
+    command = [args.aslref, "--print-lisp", "--no-exec",
                str(HERE / "memory-primitives.asl"), str(source)]
     flags_path = source.with_suffix(".aslref-args.json")
     if flags_path.exists():
@@ -440,15 +444,13 @@ def acl_result(args, source, tmp, reads, oracle=None):
         execute(command, output=ast)
     else:
         ast.write_text(execute(command))
-    oracle_setup = ""
-    oracle_check = ""
-    if oracle is not None:
-        if not isinstance(oracle, list) or any(type(v) is not int for v in oracle):
-            raise ValueError("oracle replay requires a list of integers")
-        words = " ".join(map(str, oracle))
-        oracle_setup = f"(orac (acl2::update-oracle-mode 3 orac)) (orac (acl2::update-oracle-st (quote ({words} :replay-end)) orac))"
-        oracle_check = """(- (or (equal (acl2::oracle-st orac) '(:replay-end))
-                              (cw "ORACLE-LENGTH-MISMATCH~%")))"""
+    # In list replay mode each memory read and each ASL oracle draw shares
+    # one cursor. A sentinel distinguishes exhaustion from a valid zero.
+    if oracle is None:
+        oracle = reads
+    if not isinstance(oracle, list) or any(type(v) is not int for v in oracle):
+        raise ValueError("oracle replay requires a list of integers")
+    words = " ".join(map(str, oracle))
     script = f'''
 (include-book "portcullis")
 (in-package "ASL")
@@ -457,9 +459,12 @@ def acl_result(args, source, tmp, reads, oracle=None):
 (set-inhibit-output-lst (quote (warning)))
 (acl2::set-fmt-hard-right-margin 1000 state)
 (acl2::set-fmt-soft-right-margin 1000 state)
-(b* ({oracle_setup} (- (cw "~%UNIT-BEGIN~%"))
-     ((mv res orac) (unit-run (@ :static-env) (@ :ast) (quote ({" ".join(map(str, reads))})) orac))
-     {oracle_check}
+(b* ((orac (acl2::update-oracle-mode 3 orac))
+     (orac (acl2::update-oracle-st (quote ({words} :replay-end)) orac))
+     (- (cw "~%UNIT-BEGIN~%"))
+     ((mv res orac) (unit-run (@ :static-env) (@ :ast) orac))
+     (- (or (equal (acl2::oracle-st orac) '(:replay-end))
+            (cw "ORACLE-LENGTH-MISMATCH~%")))
      (- (unit-print-outcome res))
      (- (cw "UNIT-END~%")))
   (mv nil orac))
@@ -591,7 +596,8 @@ def run_case(index, source, args, root):
             replay = json.loads(path.read_text()) if path.exists() else {}
             if not isinstance(replay, dict) or replay.keys() - {"oracle", "symbols", "arbitrary"}:
                 raise ValueError("expected a replay object with oracle, symbols or arbitrary fields")
-            concrete = args.herd_mode == "concrete"
+            concrete = args.herd_mode != "symbolic"
+            unified = args.herd_mode == "acl2-oracle"
             arbitrary = replay.get("arbitrary", [])
             if not isinstance(arbitrary, list) or any(type(v) not in (str, int, bool) for v in arbitrary):
                 raise ValueError("expected a list of scalar Herd arbitrary values")
@@ -602,11 +608,12 @@ def run_case(index, source, args, root):
             a = acl_result(args, source.resolve(), Path(tmp), reads, replay.get("oracle"))
             h = herd_result(args.aslgraph, source.resolve(),
                            Path(tmp) / "herd.tsv" if args.keep_output else None,
-                           concrete=concrete, reads=reads, arbitrary=arbitrary)
+                           concrete=concrete, reads=reads, arbitrary=arbitrary,
+                           oracle=replay.get("oracle", reads) if unified else None)
         differences = []
         for candidate in h:
             try:
-                diff = compare_results(a, candidate, reads, args.body, None if concrete else bindings,
+                diff = compare_results(a, candidate, None if unified else reads, args.body, None if concrete else bindings,
                                        concrete=concrete)
             except InconsistentCandidate:
                 continue
@@ -633,7 +640,7 @@ def main():
     p.add_argument("--no-primitives", action="store_true",
                    help="ask ASLRef to export standard library bodies for ACL2")
     p.add_argument("--aslref", default=str(ROOT / "_build/default/asllib/aslref.exe"))
-    p.add_argument("--herd-mode", choices=("concrete", "symbolic"), default="concrete",
+    p.add_argument("--herd-mode", choices=("concrete", "symbolic", "acl2-oracle"), default="concrete",
                    help="Herd execution mode (default: %(default)s)")
     p.add_argument("--aslgraph", default=str(ROOT / "_build/default/herd/aslgraph.exe"))
     p.add_argument("-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1),

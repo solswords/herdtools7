@@ -68,10 +68,7 @@ and exposes the right outputs, including an empty output set.</p>")
 expressions. A literal occupies its own position with an empty fragment.")
 
 (fty::defprod graph-context
-  ((memory-reads true-listp "Remaining externally supplied raw memory-read values, in replay order.
-A successful read consumes the head, which must be an unsigned integer fitting its width.
-Writes leave the list alone. An empty list is valid until another raw read is requested.")
-   (address-ports acl2::nat-listp "Event IDs in address actuals of successful raw accesses.")
+  ((address-ports acl2::nat-listp "Event IDs in address actuals of successful raw accesses.")
    (next-id natp "Next unused ID, initially zero. Allocating an event or entering a
 subprogram advances this shared supply. Returning to the caller preserves the advanced ID."
             :default 0)
@@ -111,10 +108,8 @@ Composition saves the enclosing fragment, starts the child with an empty fragmen
 combines the two on exit. Inspect this field after top-level evaluation for the resulting graph."
              :default (make-execution-fragment)))
   :short "State threaded through the concurrent evaluator alongside the ASL result and oracle."
-  :long "<p>Start an independent execution with @('initial-graph-context'). It installs the
-supplied memory inputs, starts in @(':entry') with an empty fragment, and leaves the
-expression-list and call handoff fields empty. The ID supply and remaining memory inputs
-are shared across calls. Intermediate fragments and pending slots have the lifetimes
+  :long "<p>Start an independent execution with @('initial-graph-context'). It starts in @(':entry') with an empty fragment, and leaves the
+expression-list and call handoff fields empty. The ID supply is shared across calls. Intermediate fragments and pending slots have the lifetimes
 described below.</p>")
 
 (define graph-edges-to ((source natp) (label graph-label-p) (nodes graph-nodes-p))
@@ -141,9 +136,9 @@ described below.</p>")
                     ((and (eq label :aslpo) (not r.nodes)) l.outputs)
                     (t r.outputs)))))
 
-(define initial-graph-context ((memory-reads true-listp))
+(define initial-graph-context ()
   :returns (context graph-context-p)
-  (make-graph-context :memory-reads memory-reads :scope :entry :fragment (make-execution-fragment)))
+  (make-graph-context :scope :entry :fragment (make-execution-fragment)))
 
 (define graph-access ((dir graph-direction-p) storage (name identifier-p) (val val-p)
                       (context graph-context-p))
@@ -317,11 +312,6 @@ labels each write with its field value from the updated record.</p>"
   :verify-guards nil
   ///
   (verify-guards graph-prepared-write))
-
-(defmacro with-remaining-checks (checks body)
-  ;; The value is already known, but each matcher or constraint contributes
-  ;; its graph and can complete abnormally.
-  `(b* (((evoo-graph &) ,checks)) ,body))
 
 (defmacro with-prepared-write (target env updated val body)
   `(b* ((preparation (graph-context->fragment context))
@@ -680,35 +670,32 @@ labels each write with its field value from the updated record.</p>"
        `(:returns (,@vals (new-context (implies (graph-context-p context) (graph-context-p new-context)))) . ,rest))
       (& (cons (add-context-return (car x)) (add-context-return (cdr x)))))))
 
-(define graph-memory-access ((name identifier-p) (params vallist-p) (args vallist-p)
-                             (env env-p) (context graph-context-p))
-  :returns (mv (res func_eval_result-p) (new-context graph-context-p))
+(define graph-memory-data ((name identifier-p) (params vallist-p) (args vallist-p)
+                           (res func_eval_result-p))
+  :returns (data maybe-val-p)
   (b* ((readp (equal name "read_memory"))
-       (width-val (car params))
-       (width (and (consp params) (val-case width-val :v_int) (v_int->val width-val)))
-       (addr (car args))
-       (context (graph-context-fix context))
-       (reads (graph-context->memory-reads context))
-       ((unless (and (equal (len params) 1)
-                     (member width '(8 16 32 64 128))
-                     (consp args)
-                     (or readp (consp (cdr args)))
-                     (equal (len args) (if readp 1 2))
-                     (val-case addr :v_bitvector)
-                     (equal (v_bitvector->len addr) 64)))
-        (mv (ev_error "Malformed memory access" (list name params args) nil) context))
-       ((when (and readp (not (and (consp reads) (unsigned-byte-p width (car reads))))))
-        (mv (ev_error "Expected externally supplied memory read" width nil) context))
-       (val (if readp (v_bitvector width (car reads)) (cadr args)))
-       ((unless (and (val-case val :v_bitvector) (equal (v_bitvector->len val) width)))
-        (mv (ev_error "Memory write width mismatch" val nil) context))
-       (id (nfix (graph-context->next-id context)))
-       (node (graph-node id (if readp :read :write) :memory (v_bitvector->val addr) val))
-       (leaf (make-execution-fragment :nodes (list node) :outputs (list id)))
-       (context (change-graph-context
-                 context :next-id (+ 1 id) :memory-reads (if readp (cdr reads) reads)
-                 :fragment (compose-fragments (graph-context->fragment context) :asldata leaf))))
-    (mv (ev_normal (func_result (and readp (list val)) (env->global env))) context)))
+       ((unless (and (eval_result-case res :ev_normal)
+                     (consp params) (equal (len params) 1)
+                     (val-case (car params) :v_int)
+                     (consp args) (equal (len args) (if readp 1 2))
+                     (val-case (car args) :v_bitvector)
+                     (equal (v_bitvector->len (car args)) 64))) nil)
+       (vals (func_result->vals (ev_normal->res res)))
+       ((unless (if readp (equal (len vals) 1) (atom vals))) nil)
+       (val (if readp (car vals) (cadr args))))
+    (and (val-case val :v_bitvector)
+         (equal (v_bitvector->len val) (v_int->val (car params)))
+         (val-fix val))))
+
+(define graph-memory-access ((readp booleanp) (addr val-p) (data val-p)
+                             (context graph-context-p))
+  :guard (val-case addr :v_bitvector)
+  :returns (new-context graph-context-p)
+  (b* ((id (graph-context->next-id context))
+       (node (graph-node id (if readp :read :write) :memory (v_bitvector->val addr) data))
+       (leaf (make-execution-fragment :nodes (list node) :outputs (list id))))
+    (change-graph-context context :next-id (+ 1 id)
+      :fragment (compose-fragments (graph-context->fragment context) :asldata leaf))))
 
 (define parallel-actuals ((parts fragment-list-p))
   :returns (fragment execution-fragment-p)
@@ -731,17 +718,34 @@ labels each write with its field value from the updated record.</p>"
   (if (atom nodes) nil
     (cons (graph-node->id (car nodes)) (graph-node-ids (cdr nodes)))))
 
+(define graph-memory-call-context ((name identifier-p) (params vallist-p) (args vallist-p)
+                                   (res func_eval_result-p)
+                                   (call-parameters fragment-list-p) (call-arguments fragment-list-p)
+                                   (before graph-context-p) (after graph-context-p))
+  :returns (context graph-context-p)
+  (b* (((unless (member-equal name '("read_memory" "write_memory"))) (graph-context-fix after))
+       (data (graph-memory-data name params args res))
+       ((unless (and data (consp args) (val-case (car args) :v_bitvector))) (graph-context-fix after))
+       (inputs (parallel-actuals (append call-parameters call-arguments)))
+       (context (change-graph-context before :fragment
+                  (compose-fragments (graph-context->fragment before) nil inputs)))
+       (readp (equal name "read_memory"))
+       (context (graph-memory-access readp (car args) data context))
+       (context (if (consp call-arguments)
+                    (change-graph-context context :address-ports
+                      (append (graph-node-ids (execution-fragment->nodes (car call-arguments)))
+                              (graph-context->address-ports context)))
+                  context)))
+    (if readp (with-scalar-return data context) context)))
+
 (defmacro with-graph-memory (name params args env body)
-  `(if (member-equal ,name '("read_memory" "write_memory"))
-       (with-primitive-actuals
-         (b* (((mv res context) (graph-memory-access ,name ,params ,args ,env context))
-              (context (if (and (consp call-arguments) (eval_result-case res :ev_normal))
-                           (change-graph-context context :address-ports
-                             (append (graph-node-ids (execution-fragment->nodes (car call-arguments)))
-                                     (graph-context->address-ports context)))
-                         context)))
-           (mv res orac context)))
-     ,body))
+  (declare (ignore env))
+  ;; A completed access replaces the body's internal graph. Its semantic
+  ;; outputs, including the advanced oracle, come directly from the body.
+  `(b* ((before context)
+        ((mv res orac context) ,body))
+     (mv res orac (graph-memory-call-context ,name ,params ,args res
+                    call-parameters call-arguments before context))))
 
 ;; Bound the fragment seen by each expression/statement rule. Subprogram
 ;; entry also allocates a scope for direct calls through the public interface.

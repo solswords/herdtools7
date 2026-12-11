@@ -93,14 +93,14 @@ one statement and returns three values.
 
 ```lisp
 (eval_stmt-graph env stmt :clk clk :orac orac
-                 :context (initial-graph-context memory-reads))
+                 :context (initial-graph-context))
 ```
 
 To include global initialization and the invocation of `main`, use the
 typed program and its static environment:
 
 ```lisp
-(eval_main-graph tenv ast (initial-graph-context memory-reads) :orac orac)
+(eval_main-graph tenv ast (initial-graph-context) :orac orac)
 ```
 
 The values are the usual evaluation result, the updated oracle, and the graph
@@ -124,14 +124,13 @@ assignments, prepared array, slice, record, collection and destructuring
 targets in the development ASL revision, independent ordinary binary operands, conditional expressions,
 short-circuit operators, conditional statements, statement sequencing, and
 `for`, `while`, and `repeat` loops.
-The concurrent interpreter recognizes the pseudo-architecture names
-`read_memory` and `write_memory` after subprogram lookup and arity checking,
-including declarations with ASL fallback bodies. These names are reserved in
-this mode. Addresses are 64-bit bitvectors and supported widths in bits are
-8, 16, 32, 64 and 128. Each read consumes an unsigned integer of the requested
-width from `memory-reads`. An exhausted list or out-of-range value gives an
-evaluation error. Writes emit events. A read after a write still takes its
-value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
+Both interpreters execute the installed bodies of `read_memory` and
+`write_memory`. On successful calls with a 64-bit address and matching
+bitvector width, the concurrent graph represents the body by one memory
+access and, for a read, a return slot. The read event carries the value
+returned by the body. The write event carries the data argument. ACL2
+accepts any natural width, including zero. Herd comparisons cover the five
+widths representable by Herd's machine-size type.
 
 ### Current differences and coverage limits
 
@@ -153,20 +152,19 @@ value from the supplied list. ASL `ARBITRARY` continues to use the oracle.
 
 ### Execution erasure
 
-Include `concurrent-erasure` to use `eval_subprogram-graph-erasure` and the
-corresponding expression, statement, block and loop rewrite rules. For the
-same environment, clock, arguments and initial oracle, dropping the graph
-context gives the original evaluator’s complete result and final oracle.
-The incoming graph context is arbitrary. The result comparison includes
-environments and error details.
+Include `concurrent-erasure` for an unconditional rewrite theorem named
+`<evaluator>-graph-erasure` for each of the 27 functions in the interpreter
+mutual recursion. Given the same semantic inputs, clock, and oracle, the
+concurrent call returns exactly the sequential result and final oracle for
+every incoming graph context. Equality includes environments, thrown values,
+and error backtraces. The proof uses a single mutual induction over the graph
+evaluators. [Erasure book](concurrent-erasure.lisp)
 
-The hypotheses are executable syntax predicates. Expressions include
-variables, literals, unary and binary operators, conditionals and Boolean
-`ARBITRARY`. Statements include sequences, declarations, returns, assertions,
-conditionals and all three loops. The subprogram theorem covers direct entry
-to bodies in this fragment and shared primitives. Nested calls, assignments, type conversions and handlers
-are outside this proof. The external memory overrides have a separate
-primitive contract. See [the erasure book](concurrent-erasure.lisp).
+Both interpreters evaluate every alternative in a pattern list, every
+constraint in a constrained integer type, and every component in a tuple
+type check. A later check can consume an oracle entry or raise an error even
+after the Boolean result is determined. For example, with `x = 1` and
+`z = 0`, both interpreters reach the division error in `x IN {1, 1 DIV z}`.
 
 Certify `concurrent-interp-tests` for executable examples on both assignment
 paths, repeated calls, conditional outputs, and external memory values.
@@ -340,10 +338,8 @@ milestones. [ASL rules](../../asllib/doc/asl.spec) · [Herd ASL backend](../../h
    its annotation, fixture, and any justified Herd divergence. Check normal
    return values and fragment outputs in addition to labeled graph relations.
    Establish event-ID freshness, edge endpoints and outputs belonging to the
-   node set, and preservation of those invariants by composition. Prove
-   sequential agreement for shared semantics under matching oracle and
-   primitive choices, accounting explicitly for the graph interpreter's
-   external-memory overrides. Certify the sequential, concurrent, trace,
+   node set, and preservation of those invariants by composition. The erasure book proves
+   sequential agreement for the full interpreter mutual recursion. Certify the sequential, concurrent, trace,
    and arbvals books and run the full differential suite. Account for each
    remaining difference by rule and each unsupported case by scope.
 

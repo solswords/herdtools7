@@ -9,6 +9,8 @@ type graph_mode = Raw | Projected
 (* Each stream is in dynamic execution order. Take values inside monadic
    continuations so constructing an untaken branch consumes nothing. *)
 let concrete = ref false
+let acl2_oracle = ref false
+let oracle_words = Queue.create ()
 let memory_reads = Queue.create ()
 let arbitrary_values = Queue.create ()
 
@@ -20,6 +22,12 @@ let integer_value s =
   try Z.of_string s with Invalid_argument _ ->
     raise (Arg.Bad (sprintf "Expected an integer, got %S." s))
 
+(* Mode 3 orac-st-read maps an out-of-range word to zero. *)
+let bounded_word limit n =
+  if Z.sign n >= 0 && Z.lt n limit then n else Z.zero
+
+let oracle_bits width n = bounded_word (Z.shift_left Z.one width) n
+
 let check_width width n =
   if width < 0 || Z.sign n < 0 || Z.numbits n > width then
     raise (Arg.Bad (sprintf "%s does not fit in %d bits." (Z.to_string n) width))
@@ -28,7 +36,7 @@ let check_consumed () =
   List.iter (fun (opt, q) ->
     if not (Queue.is_empty q) then
       raise (Arg.Bad (sprintf "%d unused %s values." (Queue.length q) opt)))
-    ["--read", memory_reads; "--arbitrary", arbitrary_values]
+    ["--read", memory_reads; "--arbitrary", arbitrary_values; "--oracle-word", oracle_words]
 
 type args = {
   mutable inputs : string list;
@@ -50,6 +58,10 @@ let parse_args () =
   let speclist =
     Arg.align
       [
+        ("--acl2-oracle", Arg.Unit (fun () -> acl2_oracle := true; concrete := true),
+         " Replay memory and ARBITRARY from one ACL2 list-mode integer stream.");
+        ("--oracle-word", Arg.String (fun s -> ignore (integer_value s); Queue.add s oracle_words),
+         "N Append one integer to the --acl2-oracle stream.");
         ("--concrete", Arg.Set concrete, " Use supplied values for memory reads and ARBITRARY.");
         ("--read", Arg.String (fun s -> Queue.add s memory_reads),
          "N Supply the next unsigned memory read value (repeatable, requires --concrete).");
@@ -83,6 +95,10 @@ let parse_args () =
   in
   Arg.parse speclist set_input usage;
   let inputs = List.rev args.inputs in
+  if not !acl2_oracle && not (Queue.is_empty oracle_words) then
+    raise (Arg.Bad "--oracle-word requires --acl2-oracle.");
+  if !acl2_oracle && not (Queue.is_empty memory_reads && Queue.is_empty arbitrary_values) then
+    raise (Arg.Bad "--acl2-oracle is incompatible with --read and --arbitrary.");
   if not !concrete && not (Queue.is_empty memory_reads && Queue.is_empty arbitrary_values) then
     raise (Arg.Bad "Replay values require --concrete.");
   if List.is_empty inputs then raise (Arg.Bad "No input file supplied.")
@@ -368,11 +384,32 @@ module GraphBackend = struct
         | None -> raise (Arg.Bad "Expected a concrete integer type bound.")
       in
       let* () = return () in
-      let s = take_value "--arbitrary" arbitrary_values in
+      let s = if !acl2_oracle then take_value "--oracle-word" oracle_words
+              else take_value "--arbitrary" arbitrary_values in
       let bad () = raise (Arg.Bad (sprintf "Invalid ARBITRARY value %S for %s."
         s (Asllib.PP.ty_to_string t))) in
       let open AST in
       match t.desc with
+      | T_Int (WellConstrained (cs, _)) when !acl2_oracle ->
+          let rec ranges acc total = function
+            | [] ->
+                if Z.equal total Z.zero then bad ();
+                let rec select index = function
+                  | [] -> bad ()
+                  | (lo, width) :: rest ->
+                      if Z.lt index width then Z.add lo index
+                      else select (Z.sub index width) rest
+                in
+                return (v_of_literal (L_Int (select (bounded_word total (integer_value s))
+                                               (List.rev acc))))
+            | c :: rest ->
+                let* lo, hi = (match c with
+                  | Constraint_Exact e -> let* x = eval_integer e in return (x, x)
+                  | Constraint_Range (l, h) ->
+                      let* lo = eval_integer l and* hi = eval_integer h in return (lo, hi)) in
+                let width = Z.max Z.zero (Z.succ (Z.sub hi lo)) in
+                ranges ((lo, width) :: acc) (Z.add total width) rest
+          in ranges [] Z.zero cs
       | T_Int constraints ->
           let n = integer_value s in
           let rec matches = function
@@ -391,6 +428,7 @@ module GraphBackend = struct
             | WellConstrained (cs, _) -> matches cs
             | _ -> bad ()) in
           if ok then return (v_of_literal (L_Int n)) else bad ()
+      | T_Bool when !acl2_oracle -> return (v_of_literal (L_Bool (Z.equal (integer_value s) Z.one)))
       | T_Bool ->
           (match String.lowercase_ascii s with
            | "true" -> return (v_of_literal (L_Bool true))
@@ -398,11 +436,15 @@ module GraphBackend = struct
            | _ -> bad ())
       | T_Bits (width, _) ->
           let* w = eval_integer width in
-          if not (Z.fits_int w) then bad ();
+          if Z.sign w < 0 || not (Z.fits_int w) then bad ();
           let width = Z.to_int w and n = integer_value s in
+          let n = if !acl2_oracle then oracle_bits width n else n in
           check_width width n;
           return (v_of_literal (L_BitVector (Asllib.Bitvector.of_z width n)))
-      | T_String -> return (v_of_literal (L_String s))
+      | T_String -> return (v_of_literal (L_String (if !acl2_oracle then "" else s)))
+      | T_Enum labels when !acl2_oracle && labels <> [] ->
+          let i = bounded_word (Z.of_int (List.length labels)) (integer_value s) in
+          return (v_of_literal (L_Label (List.nth labels (Z.to_int i))))
       | T_Enum labels when List.mem s labels -> return (v_of_literal (L_Label s))
       | _ -> bad ()
 
@@ -797,7 +839,9 @@ module GraphBackend = struct
     let loc = A.Location_global addr in
     if not !concrete then read_loc sz loc an aexp acc ii
     else
-      let n = integer_value (take_value "--read" memory_reads) in
+      let n = if !acl2_oracle then
+          oracle_bits (MachSize.nbits sz) (integer_value (take_value "--oracle-word" oracle_words))
+        else integer_value (take_value "--read" memory_reads) in
       check_width (MachSize.nbits sz) n;
       let v = v_of_literal (AST.L_Int n) in
       (* Consider exposing read_loc_with_value in the events monad so this

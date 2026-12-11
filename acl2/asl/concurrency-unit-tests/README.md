@@ -32,8 +32,9 @@ the default suite). Temporary AST files are removed after the run by default. Ad
 to retain the typed AST, ACL2 input and log, Herd raw records, and each tool's
 stderr. The runner prints the new output directory under the working directory.
 Each case has its own numbered subdirectory, including cases that fail. Add a `.asl` file to
-`cases/` to include it in both suite runs. The runner passes `--primitives memory-primitives.asl` to ASLRef so both
-signatures appear as primitive bodies in the typed AST. Herd supplies the
+`cases/` to include it in both suite runs. The runner loads `memory-primitives.asl` as ordinary ASL. Sequential reads
+evaluate `ARBITRARY: bits(N)` and sequential writes execute `pass`. The
+concurrent ACL2 interpreter recognizes the two names and emits memory events. Herd supplies the
 same names through its backend. List unsigned concrete read values in a
 sibling `.reads` file in execution order. Stores and untaken reads consume
 no entries. Run `python3 run.py cases/memory-*.asl` for the memory group.
@@ -99,9 +100,24 @@ arm.
   order. The comparator checks each concrete Herd read against that stream.
   For ASL `ARBITRARY`, the `.replay.json` sidecar supplies ACL2 oracle words
   in `oracle` and the corresponding ASL values in `arbitrary`. These are
-  separate because ACL2's encoding depends on the ASL type.
+  separate because ACL2's encoding depends on the ASL type. If a fixture
+  mixes memory reads and arbitrary choices, `oracle` is the complete
+  interleaved ACL2 word stream in dynamic order, including the memory words.
+  Without an explicit `oracle`, the harness seeds ACL2 from `.reads`.
+  It checks exact oracle consumption, including on dynamic errors. Herd
+  still takes separate memory and arbitrary inputs.
   For example, `replay-branch` uses
   `{"oracle":[1],"arbitrary":[1],"symbols":{"S1":1}}`.
+- Use `--herd-mode acl2-oracle` to give both interpreters the same list of
+  integers, taken from `oracle` or, for memory-only fixtures, from `.reads`.
+  Herd consumes the next word when it executes a memory read or a scalar
+  `ARBITRARY`. An untaken branch consumes nothing. This mode needs no
+  separate list of typed choices or expected memory reads. For example,
+  replay `[2,256,1]` directly with
+  `aslgraph7 --acl2-oracle --oracle-word 2 --oracle-word 256 --oracle-word 1 FILE`.
+  For `integer{7,20..22}` the first word selects 21. An eight-bit memory
+  read maps 256 to zero, and a boolean choice maps 1 to true. Missing
+  and surplus words are replay errors.
 - Use `--herd-mode symbolic` to exercise Herd's candidate generation and
   constraint handling. Here each memory read binds a fresh symbol, and the
   sidecar's `symbols` object binds additional free symbols by their raw Herd names.
@@ -268,7 +284,7 @@ To check fixture syntax and typing from this directory:
 
 ```sh
 for f in cases/*.asl; do
-    ../../../_build/default/asllib/aslref.exe --no-exec --primitives memory-primitives.asl "$f" || exit 1
+    ../../../_build/default/asllib/aslref.exe --no-exec memory-primitives.asl "$f" || exit 1
 done
 ```
 
