@@ -72,6 +72,79 @@ arm.
 | `builtin-rounddown`, `builtin-roundtowardszero`, `builtin-roundup` | The graph backend rejects the real literal before comparison. The independent built-in tests check rounding results. |
 | `memory-write-128` | The 128-bit store leaves an unresolved `ToAArch64` conversion in the graph. The comparator reports an unsupported operand. |
 
+### Further ACL2–Herd graph differences
+
+The seven fixtures below complete normally on both sides. Each produces a
+`DIFF` in the default concrete comparison. They exercise cases where agreement
+on values leaves a difference in the events, direct dependencies, or program order.
+
+**Control outputs of a guard.** In [conditional-guard-choice](cases/conditional-guard-choice.asl),
+the guard of an outer conditional is itself `if p then q else FALSE`.
+Both graphs give the read of `p` a control edge to the read of `q`, and
+both retain these reads as data sources for the final value. When the outer
+conditional reads `x`, ACL2 gives it direct control edges from both reads.
+Herd gives it a direct control edge only from `q`. The earlier control edge
+already orders `p` before `q`. The reverse discrepancy occurs in
+[call-return-guard](cases/call-return-guard.asl). ACL2 takes only the
+callee's return-slot read as a source for the control edge into the selected
+arm. Herd also uses the writes to the callee's formal and return slot.
+ACL2 uses the fragment's data outputs for this control bind. Herd selects
+control outputs separately, defaulting to events maximal under all its
+intra-instruction causality relations.
+[ACL2 input attachment](../concurrent-interp.lisp) · [Herd control output](../../../herd/event.ml#L1150) · [Herd ASL control bind](../../../herd/event.ml#L1678)
+
+**Data dependencies in pattern matching.** In [pattern-literal](cases/pattern-literal.asl),
+the read of `x` is the only event in `x IN {4}`. Herd connects it to the
+write of the Boolean `matched`. ACL2 keeps the read but loses that edge
+because the literal matcher supplies no outputs. In
+[pattern-conditional-bound](cases/pattern-conditional-bound.asl), the
+pattern is `if p then lo else alt`. Both graphs have a control edge from
+the read of `p` to the selected read of `lo`. Both data-order the read
+of the subject `x` before the read of `p`, but only ACL2 adds a direct
+data edge from `x` to `lo`. These exercise two separate properties of the
+same data bind. ACL2's ordered composition takes the right outputs in the
+implicit case and attaches to every right-hand node. Herd infers implicit
+outputs from the combined graph and attaches to the right-hand inputs.
+[ACL2 composition](../concurrent-interp.lisp#L131) · [ASLRef pattern expression](../../../asllib/Interpreter.ml#L724) · [Herd data composition](../../../herd/event.ml#L1535)
+
+**Program-order cycle in destructuring.** In
+[destructure-shared-rhs](cases/destructure-shared-rhs.asl), `(a, b) = (x, 5)`
+has one right-hand read and two writes. Both graphs have data edges from
+the read of `x` to both writes. Herd's raw `po` relation also contains
+both `read x → write a` and `write a → read x`, a cycle visible before
+graph comparison. ACL2 orders the target writes without introducing that
+reverse edge. ASLRef builds each component computation by projecting from
+the same right-hand computation, then sequences the assignments. ACL2
+threads the updated environment while reusing the right-hand output IDs.
+[ASLRef destructuring](../../../asllib/Interpreter.ml#L962) · [Sequencing the targets](../../../asllib/Interpreter.ml#L1725) · [ACL2 prepared writes](../concurrent-interp.lisp)
+
+**Unused width actual in a primitive.** In
+[primitive-width-argument](cases/primitive-width-argument.asl), `convert{N}`
+applies `UInt` to its `bits(N)` argument. Both return 5. ACL2 records a
+read of `convert.N` for the width actual of `UInt` as well as the read
+of the bitvector. Herd reads only the bitvector. Literal-width primitive
+tests cannot reveal the extra read. ACL2 combines parameter and argument
+graphs at primitive entry. The Herd backend's unsigned conversion ignores
+the width computation (`~n:_`).
+[ACL2 primitive inputs](../concurrent-interp.lisp#L680) · [aslgraph primitive](../../../herd/aslgraph.ml#L967)
+
+**Replay-dependent reads of arbitrary integer bounds.** In
+[arbitrary-bound-reads](cases/arbitrary-bound-reads.asl), the exact bounds
+are function parameters `first = 3` and `second = 5`. The replay selects
+3. ACL2 reads both bounds and both supply data to the return-slot write.
+The matching ASL value conceals three different Herd-side graphs:
+
+| Harness mode | Observed graph for the bounds |
+| --- | --- |
+| `concrete` (default) | Reads only `first`. Validation stops at the first constraint accepting 3. |
+| `acl2-oracle` | Reads both bounds to decode the oracle index. The reads form a data chain from `first` through `second` to the return-slot write. |
+| `symbolic` | Creates a fresh symbolic value without evaluating either bound. The fixture binds the symbol to 3 for comparison. |
+
+The first two behaviors come from the concrete replay implementation in
+`aslgraph`; Herd's symbolic backend itself creates a fresh variable.
+[ACL2 constraint resolution](../interp.lisp#L1870) · [aslgraph replay](../../../herd/aslgraph.ml#L377) · [Herd symbolic backend](../../../herd/ASLSem.ml#L211)
+
+
 ## What the comparison checks
 
 - Full mode compares every emitted event, including multiplicity. The mapping
