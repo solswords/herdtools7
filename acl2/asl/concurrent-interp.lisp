@@ -57,7 +57,10 @@ data dependence, or control dependence.")
    (edges graph-edges "Edges internal to the computation, including those added during composition.")
    (outputs acl2::nat-listp "Event IDs used as sources when this fragment is the left operand
 of an ordered composition. A computation can have events and still have no outputs, as when
-an ordered data composition ends in an event-free computation."))
+an ordered data composition ends in an event-free computation.")
+   (explicit-outputs booleanp "When true, outputs are explicitly selected (Herd Some),
+even if empty. Otherwise outputs cache the implicit result. A control bind with
+two implicit operands can retain both operands as data sources." :default nil))
   :short "Graph produced by evaluating an ASL subcomputation."
   :long "<p>An empty fragment has empty nodes, edges, and outputs. Parallel composition
 combines both output sets. Ordered composition connects the left outputs to the right nodes
@@ -136,8 +139,12 @@ described below.</p>")
     (make-execution-fragment
      :nodes (append l.nodes r.nodes)
      :edges (append l.edges r.edges (and label (graph-cross-edges l.outputs label r.nodes)))
+     :explicit-outputs (or l.explicit-outputs r.explicit-outputs)
      :outputs (cond ((not label) (append l.outputs r.outputs))
-                    ((and (eq label :aslpo) (not r.nodes)) l.outputs)
+                    ((and (not r.explicit-outputs)
+                          (or (and (eq label :aslpo) (not r.nodes))
+                              (and l.explicit-outputs (not r.outputs))))
+                     l.outputs)
                     (t r.outputs)))))
 
 (define initial-graph-context ()
@@ -406,7 +413,10 @@ labels each write with its field value from the updated record.</p>"
                                  body.nodes (graph-causal-targets body.edges))))
     (graph-set-fragment context
       (change-execution-fragment combined
-        :outputs (if use-body-outputs body.outputs (execution-fragment->outputs combined))
+        :outputs (cond ((or use-body-outputs body.explicit-outputs) body.outputs)
+                       ((execution-fragment->explicit-outputs inputs)
+                        (if body.outputs body.outputs (execution-fragment->outputs inputs)))
+                       (t (execution-fragment->outputs combined)))
         :edges (append (execution-fragment->edges combined) edges)))))
 
 (defmacro with-loop-inputs (body)
@@ -424,12 +434,12 @@ labels each write with its field value from the updated record.</p>"
     (change-graph-context context :next-id (+ 1 id)
       :fragment (compose-fragments (graph-context->fragment context) :asldata branch))))
 
-(defmacro with-choice-graph (simple test value arm-output-p body)
+(defmacro with-choice-graph (simple test value statementp body)
   `(b* ((context (graph-branch ,simple ,test ,value context))
         (decision (graph-context->fragment context))
         (context (graph-set-fragment context (make-execution-fragment))))
      (graph-after result (graph-attach-inputs decision :aslctrl
-                            (and ,arm-output-p (consp (execution-fragment->nodes
+                            (and ,statementp (consp (execution-fragment->nodes
                                                        (graph-context->fragment context))))
                             context)
        ,body)))
@@ -438,6 +448,7 @@ labels each write with its field value from the updated record.</p>"
   :returns (new-context graph-context-p)
   (graph-set-fragment context
     (change-execution-fragment (graph-context->fragment context)
+      :explicit-outputs (execution-fragment->explicit-outputs operand)
       :outputs (execution-fragment->outputs operand))))
 
 (define graph-for-step ((name identifier-p) (old integerp) (new integerp)
@@ -469,8 +480,9 @@ labels each write with its field value from the updated record.</p>"
        (context (graph-set-fragment context (make-execution-fragment)))
        (context (read-return-slots c.return-values 0 c.return-scope context)))
     (change-graph-context context :return-values nil :return-scope nil
-                          :fragment (compose-fragments c.fragment :aslpo
-                                                       (graph-context->fragment context)))))
+                          :fragment (change-execution-fragment
+                                     (compose-fragments c.fragment :aslpo (graph-context->fragment context))
+                                     :explicit-outputs t))))
 
 (define bind-formal-graphs ((names identifierlist-p) (values vallist-p)
                             (parts fragment-list-p) (context graph-context-p))

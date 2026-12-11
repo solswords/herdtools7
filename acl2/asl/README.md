@@ -243,7 +243,9 @@ the inputs of the selected arm. Expression conditionals and short-circuit
 operators do the same when an arm requires a call. With two simple arms,
 Herd’s ternary path uses the guard directly. Both the decision (or guard)
 and the selected expression can contribute to the result’s data dependencies.
-A selected direct call supplies its explicit return-slot output.
+A call explicitly selects its return-slot reads as outputs. If the selected
+arm carries that explicit selection through a negation, a sum, or a nested
+conditional, the enclosing conditional uses the arm’s outputs as well.
 
 Each evaluated loop test emits a branch event, including the terminating test.
 For `while`, the event records whether to iterate. For `repeat`, it records

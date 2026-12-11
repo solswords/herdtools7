@@ -466,6 +466,20 @@
       ((execution-fragment g) (compose-fragments left :aslpo (make-execution-fragment))))
    (and (equal g.nodes (execution-fragment->nodes left)) (not g.edges) (equal g.outputs (list 0)))))
 
+;; Some(empty) on the right overrides the guard's output. An implicit empty
+;; arm on the same conditional leaves the guard available to the consumer.
+(assert-event
+ (b* ((guard (make-execution-fragment :nodes (list (graph-node 0 :read :entry "b" (v_bool t)))
+                                      :outputs '(0)))
+      (ctx (initial-graph-context))
+      (implicit (graph-context->fragment (graph-attach-inputs guard :aslctrl nil ctx)))
+      (ctx (graph-set-fragment ctx (make-execution-fragment :explicit-outputs t)))
+      (explicit (graph-context->fragment (graph-attach-inputs guard :aslctrl nil ctx))))
+   (and (equal (execution-fragment->outputs implicit) '(0))
+        (not (execution-fragment->explicit-outputs implicit))
+        (not (execution-fragment->outputs explicit))
+        (execution-fragment->explicit-outputs explicit))))
+
 ;; Check handler dispatch and cleanup even while full-graph comparison can
 ;; stop at a missing synthetic event. An unmatched catcher propagates the
 ;; incoming exception and graph; a named handler may update surrounding

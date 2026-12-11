@@ -1732,7 +1732,7 @@ be updated since expressions can include function calls."
              (:band (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                       (val-case v1.val
                         :v_bool (if v1.val.val
-                                    (b* (((evoo (expr_result v2)) (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val (expr_desc-case (expr->desc desc.arg2) :e_call) (eval_expr v1.env desc.arg2)))
+                                    (b* (((evoo (expr_result v2)) (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val nil (eval_expr v1.env desc.arg2)))
                                          ((evob val) (eval_binop desc.op v1.val v2.val)))
                                       (evo_normal (expr_result val v2.env)))
                                   (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val nil
@@ -1744,7 +1744,7 @@ be updated since expressions can include function calls."
                        :v_bool (if v1.val.val
                                    (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val nil
                                     (evo_normal (expr_result (v_bool t) v1.env)))
-                                 (b* (((evoo (expr_result v2)) (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val (expr_desc-case (expr->desc desc.arg2) :e_call) (eval_expr v1.env desc.arg2)))
+                                 (b* (((evoo (expr_result v2)) (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val nil (eval_expr v1.env desc.arg2)))
                                       ((evob val) (eval_binop desc.op v1.val v2.val)))
                                    (evo_normal (expr_result val v2.env))))
                        :otherwise (evo_error "DE_BO: First argument of || evaluated to non-boolean"
@@ -1752,7 +1752,7 @@ be updated since expressions can include function calls."
              (:impl (b* (((evoo (expr_result v1)) (eval_expr env desc.arg1)))
                       (val-case v1.val
                         :v_bool (if v1.val.val
-                                    (b* (((evoo (expr_result v2)) (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val (expr_desc-case (expr->desc desc.arg2) :e_call) (eval_expr v1.env desc.arg2)))
+                                    (b* (((evoo (expr_result v2)) (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val nil (eval_expr v1.env desc.arg2)))
                                          ((evob val) (eval_binop desc.op v1.val v2.val)))
                                       (evo_normal (expr_result val v2.env)))
                                   (with-choice-graph (graph-simple-expr desc.arg2) desc.arg1 v1.val nil
@@ -1798,7 +1798,7 @@ be updated since expressions can include function calls."
                 ((evo choice) (val-case test.val
                                 :v_bool (ev_normal (if test.val.val desc.then desc.else))
                                 :otherwise (ev_error "bad test in e_cond" test.val (list pos)))))
-             (evtailcall (with-choice-graph (and (graph-simple-expr desc.then) (graph-simple-expr desc.else)) desc.test test.val (expr_desc-case (expr->desc choice) :e_call) (eval_expr test.env choice))))
+             (evtailcall (with-choice-graph (and (graph-simple-expr desc.then) (graph-simple-expr desc.else)) desc.test test.val nil (eval_expr test.env choice))))
            :e_getarray ;; sol
            (b* (((evoo (expr_result arr)) (eval_expr env desc.base))
                 ((evoo (expr_result idx)) (eval_expr arr.env desc.index))
