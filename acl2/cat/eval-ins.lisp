@@ -116,11 +116,15 @@
                          (norm env))))
                     ((when x.test) (err "Unimplemented" "Recursive definition with test")))
                  (norm (list (change-result result :env env))))
+        ;; Display directives do not affect model evaluation. The caller
+        ;; can retrieve the named values from the resulting environment.
+        :i_show (norm (list result))
         :i_test (b* (((app_test x.test))
                      ((expval val) (eval-exp x.test.exp :env result.env))
                      ((expval ok) (eval-test val x.test.test))
                      ((when ok) (norm (list result)))
-                     ((when x.test.name)
+                     ;; Naming an ordinary check does not make it optional.
+                     ((when (and (not (eq x.type :check)) x.test.name))
                       (norm (list (change-result result :flags (cons x.test.name result.flags))))))
                   (norm (list (change-result result :judgement :forbidden))))
         :i_procedure (b* ((proc (v_proc x.formals x.body result.env))

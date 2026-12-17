@@ -138,6 +138,48 @@ returned by the body. The write event carries the data argument. ACL2
 accepts any natural width, including zero. Herd comparisons cover the five
 widths representable by Herd's machine-size type.
 
+### Running the ASL CAT model
+
+With the ASL environment loaded and `cat2lisp` on PATH, run
+`make -C ../cat check-asl` from this directory. This translates
+[asl.cat](../../herd/libdir/asl.cat) and certifies the model and its
+[regressions](../cat/asl-graph-tests.lisp). Run the target again after
+changing the model. In ACL2, include the model book and pass the final
+context from a successful concurrent evaluation.
+
+```lisp
+(include-book "../cat/asl-model")
+
+(b* (((mv err results) (cat::eval-asl-model context))
+     ((when err) err)
+     (result (car results)))
+  (list (cat::result->judgement result)
+        (cat::env-lookup "AArch64" (cat::result->env result))))
+```
+
+The example assumes `context` is bound in the enclosing form. An evaluator
+error and a `:forbidden` judgement are distinct. A failed `asl_determinism`
+check stops evaluation before the final projection. For allowed executions
+use `cat::env-lookup` for the eight names shown at the end of the model.
+`show` has no display side effects. Event UIDs identify the original graph
+nodes, which retain the ASL values.
+
+The [translator](../cat/asl-graph.lisp) expects a complete single execution
+with fresh IDs. It uses all three edge labels as generators of `partial_po`
+and retains the direct data and control relations. It uses the greatest
+earlier write ID at the same scoped location for `rf-reg`. This assumes
+the interpreter's allocation order reflects storage updates. Reads from
+initial state have no source event. Memory reads come from the oracle,
+so memory `rf` is empty. The current model binds that relation but does
+not use it to compute its outputs.
+
+CAT event addresses are location indices, and the numeric value and
+instruction-index fields are placeholders. The bridge is specific to
+this model. Architectural globals follow `reg_of_scope_id` in
+[ASLSem.ml](../../herd/ASLSem.ml#L539). Other ASL variables, return slots
+and exception storage are local. The current tests check selected model
+outputs in ACL2. Comparison with Herd after CAT evaluation remains open.
+
 ### Current differences and coverage limits
 
 - Graph generation is partial. The evaluator can return a normal ASL result

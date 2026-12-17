@@ -106,24 +106,32 @@ if it is an error, otherwise continuing the computation."
                   (env env-p))
   :returns (mv err (val (iff (val-p val) (not err))))
   (b* ((v (var-fix v))
-       ((unless (member-equal v (special-vars)))
-        (b* ((val (env-lookup v env))
-             ((unless val)
-              (err "Unbound var" v)))
-          (val-case val
-            :v_enum (err "Unimplemented" "Special case for enum vars")
-            :otherwise (norm val)))))
-    (eval-var-special v ex)))
+       ;; Architecture inputs and subsequent let bindings shadow defaults.
+       (val (env-lookup v env))
+       ((when val)
+        (val-case val
+          :v_enum (err "Unimplemented" "Special case for enum vars")
+          :otherwise (norm val)))
+       ((when (member-equal v (special-vars))) (eval-var-special v ex)))
+    (err "Unbound var" v)))
 
+(local (defthm evtlist-p-of-set-difference
+         (implies (evtlist-p x)
+                  (evtlist-p (set-difference-equal x y)))))
 
-
-
-
-(define eval-op1 ((op op1-p) (arg val-p))
-  (declare (ignorable arg))
+(define eval-op1 ((op op1-p) (arg val-p) (ex execgraph-p))
   :returns (mv err (val (iff (val-p val) (not err))))
-  (b* ((op (op1-fix op)))
+  (b* ((op (op1-fix op))
+       (events (execgraph->evts ex)))
     (case op
+      (:comp (val-case arg
+               :v_set (norm (v_set (set-difference-equal events arg.evts)))
+               :v_rel (norm (v_rel (difference (cartesian-relation events) arg.rel)))
+               :otherwise (err "Unsupported" (msg "complement of ~x0" (val-kind arg)))))
+      (:opt (val-case arg
+              :v_rel (norm (v_rel (union (id-relation events) arg.rel)))
+              :v_empty (norm (v_rel (id-relation events)))
+              :otherwise (err "Unsupported" (msg "optional ~x0" (val-kind arg)))))
       (:inv (val-case arg
               :v_rel (norm (v_rel (inverse arg.rel)))
               :otherwise (err "Unsupported"
@@ -140,9 +148,9 @@ if it is an error, otherwise continuing the computation."
        (err "Unimplemented" (msg "unary operator ~x0" op))))))
 
 
-(local (defthm evtlist-p-of-set-difference
+(local (defthm evtlist-p-of-remove-duplicates
          (implies (evtlist-p x)
-                  (evtlist-p (set-difference-equal x y)))))
+                  (evtlist-p (remove-duplicates-equal x)))))
 
 (local (defthm vallist-p-of-set-difference
          (implies (vallist-p x)
@@ -275,7 +283,9 @@ if it is an error, otherwise continuing the computation."
 
 (define primitive-p ((x exp-p))
   (exp-case x
-    :e_var (and (member-equal x.var '("classes" "linearisations" "fromto" "tag2events" "tag2scope")) t)
+    :e_var (and (member-equal x.var '("domain" "range" "as_transitive" "classes"
+                                      "linearisations" "fromto" "tag2events" "tag2scope"))
+                t)
     :otherwise nil))
 
 (define eval-primitive ((x exp-p) (v val-p))
@@ -285,9 +295,15 @@ if it is an error, otherwise continuing the computation."
   :returns (mv err (val (iff (val-p val) (not err))))
   (b* (((e_var x))
        (fn x.var)
-       ((when (equal fn "classes"))
-        (err "Unimplemented" (msg "primitive ~s0~%" fn))))
-    (err "Unimplemented" (msg "primitive ~s0~%" fn))))
+       ((unless (member-equal fn '("domain" "range" "as_transitive")))
+        (err "Unimplemented" (msg "primitive ~s0~%" fn)))
+       ((unless (val-case v '(:v_rel :v_empty)))
+        (err "Expected relation" fn))
+       (rel (if (val-case v :v_empty) nil (v_rel->rel v))))
+    (cond ((equal fn "domain") (norm (v_set (remove-duplicates-equal (domain rel)))))
+          ((equal fn "range") (norm (v_set (remove-duplicates-equal (range rel)))))
+          ;; Materialize Herd's implicitly transitive relation.
+          (t (norm (v_rel (transitive-closure rel)))))))
 
 
 (define pair-pat0-tuple ((p pat0-list-p) (v vallist-p))
@@ -513,7 +529,7 @@ if it is an error, otherwise continuing the computation."
          :e_tag (norm (v_tag x.val))
          :e_var (eval-var x.var ex env)
          :e_op1 (b* (((expval v) (eval-exp x.arg)))
-                  (eval-op1 x.op v))
+                  (eval-op1 x.op v ex))
          :e_op (b* (((expval args) (eval-explist x.args)))
                  (eval-op2 x.op args))
          :e_app (b* (((when (primitive-p x.fn))
