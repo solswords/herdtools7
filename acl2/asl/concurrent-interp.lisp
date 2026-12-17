@@ -55,16 +55,17 @@ data dependence, or control dependence.")
 (fty::defprod execution-fragment
   ((nodes graph-nodes "Events produced by this computation.")
    (edges graph-edges "Edges internal to the computation, including those added during composition.")
-   (outputs acl2::nat-listp "Event IDs used as sources when this fragment is the left operand
-of an ordered composition. A computation can have events and still have no outputs, as when
-an ordered data composition ends in an event-free computation.")
-   (explicit-outputs booleanp "When true, outputs are explicitly selected (Herd Some),
-even if empty. Otherwise outputs cache the implicit result. A control bind with
-two implicit operands can retain both operands as data sources." :default nil))
+   (outputs acl2::nat-listp "Data sources for a consumer of this value.")
+   (explicit-outputs booleanp "An explicit selection, even when empty, overrides
+implicit data outputs. For example a call exposes its return reads." :default nil)
+   (ctrl-outputs acl2::nat-listp "Sources for control edges when this computation
+guards a choice. Implicit control outputs exclude sources of both data and
+control edges. Program order alone does not remove a control output.")
+   (explicit-ctrl-outputs booleanp "Use the selected control sources even if
+other events are causally maximal. A call selects its return reads." :default nil))
   :short "Graph produced by evaluating an ASL subcomputation."
-  :long "<p>An empty fragment has empty nodes, edges, and outputs. Parallel composition
-combines both output sets. Ordered composition connects the left outputs to the right nodes
-and exposes the right outputs, including an empty output set.</p>")
+  :long "<p>Leaves supply both kinds of output. Parallel composition combines
+each set separately. An empty fragment normally has neither kind of output.</p>")
 
 (fty::deflist fragment-list :elt-type execution-fragment :true-listp t
   :short "One fragment per expression, in source order. An empty list represents zero
@@ -131,20 +132,53 @@ described below.</p>")
     (append (graph-edges-to (car outputs) label nodes)
             (graph-cross-edges (cdr outputs) label nodes))))
 
+(define graph-causal-targets ((edges graph-edges-p))
+  :returns (ids acl2::nat-listp)
+  (if (atom edges) nil
+    (b* (((graph-edge e) (car edges))
+         (rest (graph-causal-targets (cdr edges))))
+      (if (eq e.label :aslpo) rest (cons e.target rest)))))
+
+(define graph-input-edges ((label graph-label-p) (sources acl2::nat-listp) (nodes graph-nodes-p)
+                            (targets acl2::nat-listp))
+  :returns (edges graph-edges-p)
+  (if (atom nodes) nil
+    (append (graph-cross-edges sources
+                               (if (member (graph-node->id (car nodes)) targets) :aslpo label)
+                               (list (car nodes)))
+            (graph-input-edges label sources (cdr nodes) targets))))
+
+(define graph-control-sources ((left execution-fragment-p) label (right execution-fragment-p))
+  :returns (ids acl2::nat-listp)
+  (b* (((execution-fragment l) left)
+       ((execution-fragment r) right))
+    (cond ((not label) (append l.ctrl-outputs r.ctrl-outputs))
+          (r.explicit-ctrl-outputs r.ctrl-outputs)
+          ((not r.nodes) l.ctrl-outputs)
+          (l.explicit-ctrl-outputs r.ctrl-outputs)
+          ((eq label :aslpo) (append l.ctrl-outputs r.ctrl-outputs))
+          ((eq label :aslctrl) r.ctrl-outputs)
+          ;; Data sequencing removes only the events used as data sources.
+          (t (append (set-difference-equal l.ctrl-outputs l.outputs) r.ctrl-outputs)))))
+
 (define compose-fragments ((left execution-fragment-p) label (right execution-fragment-p))
   :guard (or (null label) (graph-label-p label))
   :returns (fragment execution-fragment-p)
   (b* (((execution-fragment l) left)
-       ((execution-fragment r) right))
+       ((execution-fragment r) right)
+       (sources (if (eq label :aslctrl) l.ctrl-outputs l.outputs))
+       (edges (and label (graph-input-edges label sources r.nodes (graph-causal-targets r.edges)))))
     (make-execution-fragment
      :nodes (append l.nodes r.nodes)
-     :edges (append l.edges r.edges (and label (graph-cross-edges l.outputs label r.nodes)))
+     :edges (append l.edges r.edges edges)
+     :ctrl-outputs (graph-control-sources left label right)
+     :explicit-ctrl-outputs (or l.explicit-ctrl-outputs r.explicit-ctrl-outputs)
      :explicit-outputs (or l.explicit-outputs r.explicit-outputs)
      :outputs (cond ((not label) (append l.outputs r.outputs))
-                    ((and (not r.explicit-outputs)
-                          (or (and (eq label :aslpo) (not r.nodes))
-                              (and l.explicit-outputs (not r.outputs))))
-                     l.outputs)
+                    (r.explicit-outputs r.outputs)
+                    ((not r.nodes) l.outputs)
+                    ((and (eq label :aslctrl) (not l.explicit-outputs))
+                     (append l.outputs r.outputs))
                     (t r.outputs)))))
 
 (define initial-graph-context ()
@@ -164,7 +198,7 @@ described below.</p>")
        (id (nfix c.next-id))
        (location (if (eq storage :global) :global c.scope))
        (node (graph-node id dir location name val))
-       (leaf (make-execution-fragment :nodes (list node) :outputs (list id))))
+       (leaf (make-execution-fragment :nodes (list node) :outputs (list id) :ctrl-outputs (list id))))
     (change-graph-context context :next-id (+ 1 id)
                           :fragment (compose-fragments c.fragment
                                                        (and (eq dir :write) :asldata)
@@ -187,7 +221,7 @@ described below.</p>")
        ;; exception value without a preceding write in this execution.
        (slot (if (eq dir :write) id (or c.exception-slot id)))
        (node (graph-node id dir :exception slot value))
-       (leaf (make-execution-fragment :nodes (list node) :outputs (list id))))
+       (leaf (make-execution-fragment :nodes (list node) :outputs (list id) :ctrl-outputs (list id))))
     (change-graph-context context :next-id (+ 1 id)
                           :exception-slot (and (eq dir :write) slot)
                           :fragment (compose-fragments c.fragment
@@ -388,36 +422,15 @@ labels each write with its field value from the updated record.</p>"
                  :slice_star (and (graph-simple-expr s.factor) (graph-simple-expr s.length))))
              (graph-simple-slices (cdr x))))))
 
-(define graph-causal-targets ((edges graph-edges-p))
-  :returns (ids acl2::nat-listp)
-  (if (atom edges) nil
-    (b* (((graph-edge e) (car edges))
-         (rest (graph-causal-targets (cdr edges))))
-      (if (eq e.label :aslpo) rest (cons e.target rest)))))
-
-(define graph-input-edges ((label graph-label-p) (sources acl2::nat-listp) (nodes graph-nodes-p)
-                            (targets acl2::nat-listp))
-  :returns (edges graph-edges-p)
-  (if (atom nodes) nil
-    (append (graph-cross-edges sources
-                               (if (member (graph-node->id (car nodes)) targets) :aslpo label)
-                               (list (car nodes)))
-            (graph-input-edges label sources (cdr nodes) targets))))
-
 (define graph-attach-inputs ((inputs execution-fragment-p) (label graph-label-p)
                              (use-body-outputs booleanp) (context graph-context-p))
   :returns (new-context graph-context-p)
   (b* (((execution-fragment body) (graph-context->fragment context))
-       (combined (compose-fragments inputs nil body))
-       (edges (graph-input-edges label (execution-fragment->outputs inputs)
-                                 body.nodes (graph-causal-targets body.edges))))
+       (combined (compose-fragments inputs label body)))
     (graph-set-fragment context
-      (change-execution-fragment combined
-        :outputs (cond ((or use-body-outputs body.explicit-outputs) body.outputs)
-                       ((execution-fragment->explicit-outputs inputs)
-                        (if body.outputs body.outputs (execution-fragment->outputs inputs)))
-                       (t (execution-fragment->outputs combined)))
-        :edges (append (execution-fragment->edges combined) edges)))))
+      (if use-body-outputs
+          (change-execution-fragment combined :outputs body.outputs :explicit-outputs t)
+        combined))))
 
 (defmacro with-loop-inputs (body)
   `(b* ((inputs (graph-context->fragment context))
@@ -430,7 +443,7 @@ labels each write with its field value from the updated record.</p>"
        (id (graph-context->next-id context))
        (branch (make-execution-fragment
                 :nodes (list (graph-node id :branch (graph-context->scope context) test value))
-                :outputs (list id))))
+                :outputs (list id) :ctrl-outputs (list id))))
     (change-graph-context context :next-id (+ 1 id)
       :fragment (compose-fragments (graph-context->fragment context) :asldata branch))))
 
@@ -482,6 +495,9 @@ labels each write with its field value from the updated record.</p>"
     (change-graph-context context :return-values nil :return-scope nil
                           :fragment (change-execution-fragment
                                      (compose-fragments c.fragment :aslpo (graph-context->fragment context))
+                                     :ctrl-outputs (execution-fragment->outputs
+                                                    (graph-context->fragment context))
+                                     :explicit-ctrl-outputs t
                                      :explicit-outputs t))))
 
 (define bind-formal-graphs ((names identifierlist-p) (values vallist-p)
@@ -668,7 +684,7 @@ labels each write with its field value from the updated record.</p>"
   :returns (new-context graph-context-p)
   (b* ((id (graph-context->next-id context))
        (node (graph-node id (if readp :read :write) :memory (v_bitvector->val addr) data))
-       (leaf (make-execution-fragment :nodes (list node) :outputs (list id))))
+       (leaf (make-execution-fragment :nodes (list node) :outputs (list id) :ctrl-outputs (list id))))
     (change-graph-context context :next-id (+ 1 id)
       :fragment (compose-fragments (graph-context->fragment context) :asldata leaf))))
 

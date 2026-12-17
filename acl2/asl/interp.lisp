@@ -1719,7 +1719,9 @@ be updated since expressions can include function calls."
                                                                (local-env->storage (env->local env))
                                                                (global-env->storage (env->global env)))))))
            :e_pattern (b* (((evoo (expr_result v1)) (eval_expr env desc.expr))
-                           ((evoo val) (with-graph-composition (:on-normal :asldata)
+                           ;; The comparison consumes both values. Computing the
+                           ;; pattern bounds does not consume the subject.
+                           ((evoo val) (with-graph-composition (:on-normal nil)
                                          (eval_pattern_matcher v1.env v1.val desc.pattern))))
                         (evo_normal (expr_result val v1.env)))
            :e_unop ;; anna

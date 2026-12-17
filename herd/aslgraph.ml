@@ -375,7 +375,26 @@ module GraphBackend = struct
     | _ -> None
 
   let v_unknown_of_type ~eval_expr_sef (t : AST.ty) =
-    if not !concrete then return (V.fresh_var ())
+    (* Bounds contribute independently to the choice. Evaluate the entire
+       domain even when the first constraint accepts the replayed value. *)
+    let open AST in
+    let rec bounds = function
+      | [] -> return []
+      | c :: rest ->
+          let* range = (match c with
+            | Constraint_Exact e ->
+                let* x = eval_expr_sef e in return (x, x)
+            | Constraint_Range (l, h) ->
+                let* lo = eval_expr_sef l and* hi = eval_expr_sef h in
+                return (lo, hi))
+          and* tail = bounds rest in
+          return (range :: tail)
+    in
+    if not !concrete then
+      let* _ = (match t.desc with
+        | T_Int (WellConstrained (cs, _)) -> bounds cs
+        | _ -> return []) in
+      return (V.fresh_var ())
     else
       let eval_integer expr =
         let* v = eval_expr_sef expr in
@@ -390,44 +409,33 @@ module GraphBackend = struct
         s (Asllib.PP.ty_to_string t))) in
       let open AST in
       match t.desc with
-      | T_Int (WellConstrained (cs, _)) when !acl2_oracle ->
-          let rec ranges acc total = function
-            | [] ->
-                if Z.equal total Z.zero then bad ();
-                let rec select index = function
-                  | [] -> bad ()
-                  | (lo, width) :: rest ->
-                      if Z.lt index width then Z.add lo index
-                      else select (Z.sub index width) rest
-                in
-                return (v_of_literal (L_Int (select (bounded_word total (integer_value s))
-                                               (List.rev acc))))
-            | c :: rest ->
-                let* lo, hi = (match c with
-                  | Constraint_Exact e -> let* x = eval_integer e in return (x, x)
-                  | Constraint_Range (l, h) ->
-                      let* lo = eval_integer l and* hi = eval_integer h in return (lo, hi)) in
-                let width = Z.max Z.zero (Z.succ (Z.sub hi lo)) in
-                ranges ((lo, width) :: acc) (Z.add total width) rest
-          in ranges [] Z.zero cs
-      | T_Int constraints ->
-          let n = integer_value s in
-          let rec matches = function
-            | [] -> return false
-            | c :: rest ->
-                let* ok = (match c with
-                  | Constraint_Exact e ->
-                      let* x = eval_integer e in return (Z.equal n x)
-                  | Constraint_Range (lo, hi) ->
-                      let* l = eval_integer lo and* h = eval_integer hi in
-                      return (Z.leq l n && Z.leq n h)) in
-                if ok then return true else matches rest
+      | T_Int (WellConstrained (cs, _)) ->
+          let* pairs = bounds cs in
+          let range (l, h) =
+            match v_to_z l, v_to_z h with
+            | Some lo, Some hi -> lo, Z.max Z.zero (Z.succ (Z.sub hi lo))
+            | _ -> bad ()
           in
-          let* ok = (match constraints with
-            | UnConstrained -> return true
-            | WellConstrained (cs, _) -> matches cs
-            | _ -> bad ()) in
-          if ok then return (v_of_literal (L_Int n)) else bad ()
+          let ranges = List.map range pairs in
+          let n = integer_value s in
+          let result =
+            if !acl2_oracle then begin
+              let total = List.fold_left (fun acc (_, w) -> Z.add acc w) Z.zero ranges in
+              if Z.equal total Z.zero then bad ();
+              let rec select index = function
+                | [] -> bad ()
+                | (lo, width) :: rest ->
+                    if Z.lt index width then Z.add lo index
+                    else select (Z.sub index width) rest
+              in
+              select (bounded_word total n) ranges
+            end else if List.exists (fun (lo, width) ->
+                Z.leq lo n && Z.lt n (Z.add lo width)) ranges then n
+            else bad ()
+          in
+          return (v_of_literal (L_Int result))
+      | T_Int UnConstrained -> return (v_of_literal (L_Int (integer_value s)))
+      | T_Int _ -> bad ()
       | T_Bool when !acl2_oracle -> return (v_of_literal (L_Bool (Z.equal (integer_value s) Z.one)))
       | T_Bool ->
           (match String.lowercase_ascii s with

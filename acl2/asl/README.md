@@ -105,12 +105,18 @@ typed program and its static environment:
 
 The values are the usual evaluation result, the updated oracle, and the graph
 context. Start each independent execution with a fresh context. Read the graph
-with `graph-context->fragment`. Its `nodes`, `edges`, and `outputs` fields
+with `graph-context->fragment`. Its `nodes`, `edges`, `outputs`, and `ctrl-outputs` fields
 represent sets. A node has the form `(id direction scope identifier value)`.
 For a raw memory access, scope is `:memory`, the identifier is a concrete byte
 address, and the ASL bitvector value retains the access width. An edge has the
-form `(source label target)`. Ordered composition connects each left output to
-every right node and exposes the right outputs. Program order retains the earlier outputs across an event-free continuation. Parallel composition takes the union of the outputs.
+form `(source label target)`. Data and control composition connect the corresponding
+left outputs to right events with no incoming causal edge. Other right
+events receive program order. An event-free implicit continuation preserves
+the earlier sources. Parallel composition unions each output set separately.
+For a simple conditional, the guard and selected read can both supply data,
+but only the selected read remains a control source once the guard controls
+that read. Calls explicitly select return reads for both sets, using
+`explicit-outputs` and `explicit-ctrl-outputs`.
 
 Local scopes have the form `(function-name call-id)`. Direct evaluation outside
 a subprogram uses `:entry`. Calls and events share a monotonically increasing

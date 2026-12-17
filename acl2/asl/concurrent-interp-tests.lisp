@@ -155,6 +155,8 @@
         (assign (stmt (s_assign target rhs) pos))
         ((mv seq orac) (eval_subprogram env "pair" nil nil :clk 5))
         (context (initial-graph-context))
+        ((mv call-result orac called) (eval_expr-graph env rhs :clk 5))
+        ((execution-fragment call-graph) (graph-context->fragment called))
         ((mv direct orac produced) (eval_subprogram-graph env "pair" nil nil :clk 5))
         ((mv res orac context) (eval_stmt-graph env assign :clk 5))
         ((execution-fragment g) (graph-context->fragment context)))
@@ -162,6 +164,11 @@
               (eval_result-case seq :ev_normal)
               (equal (func_result->vals (ev_normal->res seq))
                      (list (v_array (list (v_int 2) (v_int 5)))))
+              (eval_result-case call-result :ev_normal)
+              call-graph.explicit-outputs
+              call-graph.explicit-ctrl-outputs
+              (equal call-graph.outputs '(3 4))
+              (equal call-graph.ctrl-outputs '(3 4))
               (equal (graph-context->return-values produced) (list (v_int 2) (v_int 5)))
               (eval_result-case res :ev_normal)
               (equal g.nodes
@@ -200,6 +207,8 @@
               (equal g.nodes (list (list 0 :read :entry "guard" (v_bool take-then))
                                    (list 1 :read :entry (if take-then "left" "right") (v_int 7))))
               (equal g.edges '((0 :aslctrl 1)))
+              (equal g.ctrl-outputs '(1))
+              (not g.explicit-ctrl-outputs)
               (equal g.outputs '(0 1)))
          orac))))
 
@@ -624,7 +633,7 @@
                            (graph-node 0 :read :global "a" (v_int 7))
                            (graph-node 2 :read :global "array" (v_array (list (v_int 2))))
                            (graph-node 3 :write :global "array" (v_array (list (v_int 7))))))
-              (acl2::set-equiv g.edges '((1 :asldata 0) (1 :asldata 2) (1 :asldata 3)
+              (acl2::set-equiv g.edges '((1 :asldata 0) (1 :asldata 2) (1 :aslpo 3)
                                    (0 :asldata 3) (2 :asldata 3)))
               (equal g.outputs '(3)))
          orac))))
