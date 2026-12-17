@@ -155,42 +155,11 @@ module Make (Conf : Config) = struct
   let barriers = []
   let isync = None
   let atomic_pair_allowed _ _ = true
-  module Mixed (SZ : ByteSize.S) : sig
-    val build_semantics : test -> A.inst_instance_id -> (proc * branch) M.t
-    val can_unset_af_loc : event -> A.V.v option
-    val spurious_setaf : value:A.V.v -> location:A.V.v -> unit M.t
-  end = struct
-    module Mixed = M.Mixed (SZ)
-
+  module BackendOps = struct
     let ( let* ) = M.asl_data
     let ( and* ) = M.( >>| )
-    let return = M.unitT
     let ( >>= ) = M.asl_data
-
-    let aneutral = AArch64Annot.N
-    let aatomic = AArch64Annot.X
-    and aexp = AArch64Explicit.Exp
-    and areg = Access.REG
-    and avir = Access.VIR
-    and apte = Access.PTE DISide.Data
-    let areg_std = (aneutral,aexp,Access.REG)
-
-    (**************************************************************************)
-    (* ASL-PO handling                                                        *)
-    (**************************************************************************)
-
-    let incr (poi : A.program_order_index ref) : A.program_order_index =
-      let i = !poi in
-      let () = poi := A.next_po_index i in
-      i
-
-    let use_ii_with_poi ii poi =
-      let program_order_index = incr poi in
-      { ii with A.program_order_index }
-
-    (**************************************************************************)
-    (* Values handling                                                        *)
-    (**************************************************************************)
+    let return = M.unitT
 
     (*
      * Non-resolved values are "frozen" into constants.
@@ -203,13 +172,6 @@ module Make (Conf : Config) = struct
     let as_constant = function
       | V.Val c -> c
       | V.Var id -> Constant.Frozen id
-
-    let freeze_constant = function
-      | V.Val c -> c
-      | V.Var id ->  Constant.Frozen id
-
-    let v_unknown_of_type ~eval_expr_sef:(_: Asllib.AST.expr -> V.v M.t) _t =
-      return (V.fresh_var ())
 
     let v_of_literal =
       let open AST in
@@ -253,6 +215,202 @@ module Make (Conf : Config) = struct
       | c ->
           Warn.fatal "Cannot concretise symbolic value %s as a boolean"
             (V.pp_v (V.Val c))
+
+    let logor v1 v2 =
+      match (v1, v2) with
+      | V.Val (Constant.Concrete (ASLScalar.S_BitVector bv)), v
+        when Asllib.Bitvector.is_zeros bv ->
+          return v
+      | v, V.Val (Constant.Concrete (ASLScalar.S_BitVector bv))
+        when Asllib.Bitvector.is_zeros bv ->
+          return v
+      | _ -> M.op Op.Or v1 v2
+
+    let boolop herdop shortcut v1 v2 =
+      match (v1, v2) with
+      | V.Val (Constant.Concrete (ASLScalar.S_Bool b)), v
+      | v, V.Val (Constant.Concrete (ASLScalar.S_Bool b)) ->
+          return @@ shortcut b v
+      | _ -> M.op herdop v1 v2
+
+    let concat v1 v2 =
+      match (v1, v2) with
+      | V.Val (Constant.Concrete (ASLScalar.S_BitVector bv)), v
+        when Asllib.Bitvector.length bv = 0 ->
+          return v
+      | v, V.Val (Constant.Concrete (ASLScalar.S_BitVector bv))
+        when Asllib.Bitvector.length bv = 0 ->
+          return v
+      | _ -> M.op (Op.ArchOp ASLOp.Concat) v1 v2
+
+    let is_valid_trailing_bits z =
+      let open Z in
+      fits_int z && match to_int z with 1 | 2 | 4 | 8 -> true | _ -> false
+
+    let binop_mod v1 v2 =
+      match (v1, v2) with
+      | ( (V.Val Constant.(Symbolic _) | V.Var _),
+          V.Val (Constant.Concrete (ASLScalar.S_Int z)) )
+        when is_valid_trailing_bits z ->
+          return V.zero
+      | _ -> M.op Op.Rem v1 v2
+
+    let binop ~unsupported =
+      let open AST in
+      let v_true = V.Val (Constant.Concrete (ASLScalar.S_Bool true))
+      and v_false = V.Val (Constant.Concrete (ASLScalar.S_Bool false)) in
+      function
+      | `AND -> M.op Op.And
+      | `BAND -> boolop Op.And (fun b v -> if b then v else v_false)
+      | `BEQ -> M.op Op.Eq
+      | `BOR -> boolop Op.Or (fun b v -> if b then v_true else v)
+      | `DIV -> M.op Op.Div
+      | `MOD -> binop_mod
+      | `DIVRM -> M.op (Op.ArchOp ASLOp.Divrm)
+      | `XOR -> M.op Op.Xor
+      | `EQ -> M.op Op.Eq
+      | `GT -> M.op Op.Gt
+      | `GE -> M.op Op.Ge
+      | `LT -> M.op Op.Lt
+      | `LE -> M.op Op.Le
+      | `SUB -> M.op Op.Sub
+      | `MUL -> M.op Op.Mul
+      | `NE -> M.op Op.Ne
+      | `OR -> logor
+      | `ADD -> M.op Op.Add
+      | `SHL -> M.op Op.ShiftLeft
+      | `SHR -> M.op Op.ShiftRight
+      | `BV_CONCAT -> concat
+      | `BIC -> M.op Op.AndNot2
+      | `STR_CONCAT -> M.op (Op.ArchOp ASLOp.StringConcat)
+      | `POW -> M.op (Op.ArchOp ASLOp.Pow)
+      | (`IMPL | `RDIV) as op ->
+          unsupported op
+
+    let unop op =
+      let open AST in
+      match op with
+      | BNOT -> M.op1 (Op.ArchOp1 ASLOp.BoolNot)
+      | NEG -> M.op Op.Sub V.zero
+      | NOT -> M.op1 Op.Inv
+
+    let ternary ~invalid_condition = function
+      | V.Val (Constant.Concrete (ASLScalar.S_Bool true)) -> fun m1 _ -> m1 ()
+      | V.Val (Constant.Concrete (ASLScalar.S_Bool false)) -> fun _ m2 -> m2 ()
+      | V.Val (Constant.Concrete _) as v ->
+          invalid_condition v
+      | v ->
+          fun m1 m2 ->
+            let* v1 = m1 () and* v2 = m2 () in
+            M.op3 Op.If v v1 v2
+
+    let create_vector li =
+      let li = List.map as_constant li in
+      return (V.Val (Constant.ConcreteVector li))
+
+    let create_record li =
+      let record =
+        List.to_seq li
+        |> Seq.map (fun (x, v) -> (x, as_constant v))
+        |> StringMap.of_seq
+      in
+      return (V.Val (Constant.ConcreteRecord record))
+
+    let create_exception = create_record
+    let freeze = function V.Val c -> V.Val c | V.Var i -> V.Val (V.freeze i)
+
+    let unfreeze = function
+      | V.Val (Constant.Frozen i) -> return (V.Var i)
+      | v -> return v
+
+    let get_index i v = M.op1 (Op.ArchOp1 (ASLOp.GetIndex i)) v >>= unfreeze
+    let set_index i v vec = M.op (Op.ArchOp (ASLOp.SetIndex i)) vec (freeze v)
+
+    let get_field name v =
+      M.op1 (Op.ArchOp1 (ASLOp.GetField name)) v >>= unfreeze
+
+    let set_field name v record =
+      M.op (Op.ArchOp (ASLOp.SetField name)) record (freeze v)
+
+    let read_from_bitvector ~loc:_ positions bvs =
+      let positions = Asllib.ASTUtils.slices_to_positions v_as_int positions in
+      let arch_op1 = ASLOp.BVSlice positions in
+      M.op1 (Op.ArchOp1 arch_op1) bvs
+
+    let write_to_bitvector positions w v =
+      let positions = Asllib.ASTUtils.slices_to_positions v_as_int positions in
+      M.op (Op.ArchOp (ASLOp.BVSliceSet positions)) v w
+
+    let concat_bitvectors bvs =
+      let bvs =
+        let filter = function
+          | V.Val (Constant.Concrete (ASLScalar.S_BitVector bv)) ->
+              Asllib.Bitvector.length bv > 0
+          | _ -> true
+        in
+        List.filter filter bvs
+      in
+      match bvs with
+      | [] -> V.Val (Constant.Concrete ASLScalar.empty) |> return
+      | [ x ] -> return x
+      | h :: t ->
+          let folder acc v =
+            let* acc = acc in
+            M.op (Op.ArchOp ASLOp.Concat) acc v
+          in
+          List.fold_left folder (return h) t
+
+    let bitvector_length v = M.op1 (Op.ArchOp1 ASLOp.BVLength) v
+  end
+
+  module Mixed (SZ : ByteSize.S) : sig
+    val build_semantics : test -> A.inst_instance_id -> (proc * branch) M.t
+    val can_unset_af_loc : event -> A.V.v option
+    val spurious_setaf : value:A.V.v -> location:A.V.v -> unit M.t
+  end = struct
+    module Mixed = M.Mixed (SZ)
+    open BackendOps
+
+    let binop op =
+      BackendOps.binop
+        ~unsupported:(fun op ->
+          Warn.fatal "ASL operation %s not yet implement in ASLSem."
+            (Asllib.PP.binop_to_string op))
+        op
+
+    let ternary v =
+      BackendOps.ternary
+        ~invalid_condition:(fun v ->
+          Warn.fatal "ASL Type error: got %s for a ternary." (V.pp_v v))
+        v
+
+    let aneutral = AArch64Annot.N
+    let aatomic = AArch64Annot.X
+    and aexp = AArch64Explicit.Exp
+    and areg = Access.REG
+    and avir = Access.VIR
+    and apte = Access.PTE DISide.Data
+    let areg_std = (aneutral,aexp,Access.REG)
+
+    (**************************************************************************)
+    (* ASL-PO handling                                                        *)
+    (**************************************************************************)
+
+    let incr (poi : A.program_order_index ref) : A.program_order_index =
+      let i = !poi in
+      let () = poi := A.next_po_index i in
+      i
+
+    let use_ii_with_poi ii poi =
+      let program_order_index = incr poi in
+      { ii with A.program_order_index }
+
+    (**************************************************************************)
+    (* Values handling                                                        *)
+    (**************************************************************************)
+
+    let v_unknown_of_type ~eval_expr_sef:(_: Asllib.AST.expr -> V.v M.t) _t =
+      return (V.fresh_var ())
 
     let datasize_to_machsize v =
       match v_as_int v with
@@ -378,95 +536,6 @@ module Make (Conf : Config) = struct
       | V.Val (Constant.Concrete (ASLScalar.S_Bool b)) -> if b then m2 else m3
       | b -> M.choiceT b m2 m3
 
-    let logor v1 v2 =
-      match (v1, v2) with
-      | V.Val (Constant.Concrete (ASLScalar.S_BitVector bv)), v
-        when Asllib.Bitvector.is_zeros bv ->
-          return v
-      | v, V.Val (Constant.Concrete (ASLScalar.S_BitVector bv))
-        when Asllib.Bitvector.is_zeros bv ->
-          return v
-      | _ -> M.op Op.Or v1 v2
-
-    let boolop herdop shortcut v1 v2 =
-      match (v1, v2) with
-      | V.Val (Constant.Concrete (ASLScalar.S_Bool b)), v
-      | v, V.Val (Constant.Concrete (ASLScalar.S_Bool b)) ->
-          return @@ shortcut b v
-      | _ -> M.op herdop v1 v2
-
-    let concat v1 v2 =
-      match (v1, v2) with
-      | V.Val (Constant.Concrete (ASLScalar.S_BitVector bv)), v
-        when Asllib.Bitvector.length bv = 0 ->
-          return v
-      | v, V.Val (Constant.Concrete (ASLScalar.S_BitVector bv))
-        when Asllib.Bitvector.length bv = 0 ->
-          return v
-      | _ -> M.op (Op.ArchOp ASLOp.Concat) v1 v2
-
-    let is_valid_trailing_bits z =
-      let open Z in
-      fits_int z && match to_int z with 1 | 2 | 4 | 8 -> true | _ -> false
-
-    let binop_mod v1 v2 =
-      match (v1, v2) with
-      | ( (V.Val Constant.(Symbolic _) | V.Var _),
-          V.Val (Constant.Concrete (ASLScalar.S_Int z)) )
-        when is_valid_trailing_bits z ->
-          return V.zero
-      | _ -> M.op Op.Rem v1 v2
-
-    let binop =
-      let open AST in
-      let v_true = V.Val (Constant.Concrete (ASLScalar.S_Bool true))
-      and v_false = V.Val (Constant.Concrete (ASLScalar.S_Bool false)) in
-      function
-      | `AND -> M.op Op.And
-      | `BAND -> boolop Op.And (fun b v -> if b then v else v_false)
-      | `BEQ -> M.op Op.Eq
-      | `BOR -> boolop Op.Or (fun b v -> if b then v_true else v)
-      | `DIV -> M.op Op.Div
-      | `MOD -> binop_mod
-      | `DIVRM -> M.op (Op.ArchOp ASLOp.Divrm)
-      | `XOR -> M.op Op.Xor
-      | `EQ -> M.op Op.Eq
-      | `GT -> M.op Op.Gt
-      | `GE -> M.op Op.Ge
-      | `LT -> M.op Op.Lt
-      | `LE -> M.op Op.Le
-      | `SUB -> M.op Op.Sub
-      | `MUL -> M.op Op.Mul
-      | `NE -> M.op Op.Ne
-      | `OR -> logor
-      | `ADD -> M.op Op.Add
-      | `SHL -> M.op Op.ShiftLeft
-      | `SHR -> M.op Op.ShiftRight
-      | `BV_CONCAT -> concat
-      | `BIC -> M.op Op.AndNot2
-      | `STR_CONCAT -> M.op (Op.ArchOp ASLOp.StringConcat)
-      | `POW -> M.op (Op.ArchOp ASLOp.Pow)
-      | (`IMPL | `RDIV) as op ->
-          Warn.fatal "ASL operation %s not yet implement in ASLSem."
-            (Asllib.PP.binop_to_string op)
-
-    let unop op =
-      let open AST in
-      match op with
-      | BNOT -> M.op1 (Op.ArchOp1 ASLOp.BoolNot)
-      | NEG -> M.op Op.Sub V.zero
-      | NOT -> M.op1 Op.Inv
-
-    let ternary = function
-      | V.Val (Constant.Concrete (ASLScalar.S_Bool true)) -> fun m1 _ -> m1 ()
-      | V.Val (Constant.Concrete (ASLScalar.S_Bool false)) -> fun _ m2 -> m2 ()
-      | V.Val (Constant.Concrete _) as v ->
-          Warn.fatal "ASL Type error: got %s for a ternary." (V.pp_v v)
-      | v ->
-          fun m1 m2 ->
-            let* v1 = m1 () and* v2 = m2 () in
-            M.op3 Op.If v v1 v2
-
     let reg_of_scope_id x scope =
       match (x, scope) with
       | "RESADDR", Scope.Global false -> ArchReg AArch64Base.ResAddr
@@ -500,64 +569,6 @@ module Make (Conf : Config) = struct
 
     let on_write_identifier = on_access_identifier Dir.W
     and on_read_identifier = on_access_identifier Dir.R
-
-    let create_vector li =
-      let li = List.map freeze_constant li in
-      return (V.Val (Constant.ConcreteVector li))
-
-    let create_record li =
-      let record =
-        List.to_seq li
-        |> Seq.map (fun (x, v) -> (x, as_constant v))
-        |> StringMap.of_seq
-      in
-      return (V.Val (Constant.ConcreteRecord record))
-
-    let create_exception = create_record
-    let freeze = function V.Val c -> V.Val c | V.Var i -> V.Val (V.freeze i)
-
-    let unfreeze = function
-      | V.Val (Constant.Frozen i) -> return (V.Var i)
-      | v -> return v
-
-    let get_index i v = M.op1 (Op.ArchOp1 (ASLOp.GetIndex i)) v >>= unfreeze
-    let set_index i v vec = M.op (Op.ArchOp (ASLOp.SetIndex i)) vec (freeze v)
-
-    let get_field name v =
-      M.op1 (Op.ArchOp1 (ASLOp.GetField name)) v >>= unfreeze
-
-    let set_field name v record =
-      M.op (Op.ArchOp (ASLOp.SetField name)) record (freeze v)
-
-    let read_from_bitvector ~loc:_ positions bvs =
-      let positions = Asllib.ASTUtils.slices_to_positions v_as_int positions in
-      let arch_op1 = ASLOp.BVSlice positions in
-      M.op1 (Op.ArchOp1 arch_op1) bvs
-
-    let write_to_bitvector positions w v =
-      let positions = Asllib.ASTUtils.slices_to_positions v_as_int positions in
-      M.op (Op.ArchOp (ASLOp.BVSliceSet positions)) v w
-
-    let concat_bitvectors bvs =
-      let bvs =
-        let filter = function
-          | V.Val (Constant.Concrete (ASLScalar.S_BitVector bv)) ->
-              Asllib.Bitvector.length bv > 0
-          | _ -> true
-        in
-        List.filter filter bvs
-      in
-      match bvs with
-      | [] -> V.Val (Constant.Concrete ASLScalar.empty) |> return
-      | [ x ] -> return x
-      | h :: t ->
-          let folder acc v =
-            let* acc = acc in
-            M.op (Op.ArchOp ASLOp.Concat) acc v
-          in
-          List.fold_left folder (return h) t
-
-    let bitvector_length v = M.op1 (Op.ArchOp1 ASLOp.BVLength) v
 
     (**************************************************************************)
     (* Primitives and helpers                                                 *)

@@ -200,19 +200,9 @@ let primitive_support_ast = function
       Asllib.Builder.from_string `ASLv1 ~filename:"aslgraph-primitives.asl"
         ~ast_string:primitive_support_asl
 
-let enabled_variant = function Variant.ASL | Variant.Deps -> true | _ -> false
-
-module TypeCheck = Asllib.Typing.Annotate (struct
-  let check = Asllib.Typing.TypeCheckNoWarn
-  let output_format = Asllib.Error.HumanReadable
-  let print_typed = false
-  let err_buffer = None
-  let asl1_revision = Asllib.AST.DEV
-  let use_field_getter_extension = false
-  let fine_grained_side_effects = false
-  let use_conflicting_side_effects_extension = false
-  let override_mode = Asllib.Typing.Permissive
-end)
+let enabled_variant = function
+  | Variant.ASL | Variant.Deps | Variant.ASLType `TypeCheck -> true
+  | _ -> false
 
 module Config = struct
   let verbose = 0
@@ -302,20 +292,6 @@ module GraphSem = ASLSem.Make (struct
   let libfind _ = assert false
 end)
 
-module GraphInterpreterConfig = struct
-  let out_buffer = None
-  let version_eac2_or_before = false
-  let unroll = match Config.unroll with None -> 4 | Some u -> u
-  let recursive_unroll _ = Some 4
-  let error_handling_time = Asllib.Error.Dynamic
-  let empty_branching_effects_optimization = false
-  let log_nondet_choice = false
-  let display_call_stack_on_error = false
-  let track_symbolic_path = true
-  let bit_clear_optimisation = true
-  module Instr = Asllib.Instrumentation.SemanticsNoInstr
-end
-
 module GraphBackend = struct
   module A = GraphSem.A
   module E = GraphSem.E
@@ -323,16 +299,12 @@ module GraphBackend = struct
   module Act = GraphSem.Act
   module V = GraphSem.V
   module Scope = ASLBase.Scope
+  include GraphSem.BackendOps
 
   type value = V.v
   type value_range = value * value
   type 'a m = 'a M.t
   type primitive = value m list -> value m list -> value m list m
-
-  let ( let* ) = M.asl_data
-  let ( and* ) = M.( >>| )
-  let ( >>= ) = M.asl_data
-  let return = M.unitT
 
   let aneutral = AArch64Annot.N
   let aatomic = AArch64Annot.X
@@ -345,34 +317,6 @@ module GraphBackend = struct
   let debug_value = V.pp_v
   let is_undetermined = function V.Var _ -> true | V.Val _ -> false
   let v_of_int = V.intToV
-
-  let as_constant = function
-    | V.Val c -> c
-    | V.Var id -> Constant.Frozen id
-
-  let freeze_constant = function
-    | V.Val c -> c
-    | V.Var id -> Constant.Frozen id
-
-  let v_of_literal =
-    let open AST in
-    let open ASLScalar in
-    let concrete v = Constant.Concrete v in
-    let tr = function
-      | L_Int i -> S_Int i |> concrete
-      | L_Bool b -> S_Bool b |> concrete
-      | L_BitVector bv -> S_BitVector bv |> concrete
-      | L_Real f ->
-          eprintf "real: %s\n%!" (Q.to_string f);
-          Warn.fatal "Cannot use reals yet."
-      | L_String s -> S_String s |> concrete
-      | L_Label s -> S_Label s |> concrete
-    in
-    fun v -> V.Val (tr v)
-
-  let v_to_z = function
-    | V.Val (Constant.Concrete (ASLScalar.S_Int i)) -> Some i
-    | _ -> None
 
   let v_unknown_of_type ~eval_expr_sef (t : AST.ty) =
     (* Bounds contribute independently to the choice. Evaluate the entire
@@ -456,117 +400,18 @@ module GraphBackend = struct
       | T_Enum labels when List.mem s labels -> return (v_of_literal (L_Label s))
       | _ -> bad ()
 
-  let v_to_label = function
-    | V.Val (Constant.Concrete (ASLScalar.S_Label l)) -> l
-    | v -> Warn.fatal "Cannot make a label out of value %s" (V.pp_v v)
-
-  let v_as_int = function
-    | V.Val (Constant.Concrete i) -> V.Cst.Scalar.to_int i
-    | v -> Warn.fatal "Cannot concretise symbolic value %s as an int" (V.pp_v v)
-
-  let cst_as_int cst = v_as_int (V.Val cst)
-  let cst_as_label cst = v_to_label (V.Val cst)
-
-  let v_as_record = function
-    | V.Val (Constant.ConcreteRecord map) -> map
-    | v ->
-        Warn.fatal "Cannot concretise symbolic value %s as a record"
-          (V.pp_v v)
-
-  let cst_as_bool = function
-    | Constant.Concrete (ASLScalar.S_Bool b) -> b
-    | c ->
-        Warn.fatal "Cannot concretise symbolic value %s as a boolean"
-          (V.pp_v (V.Val c))
-
-  let logor v1 v2 =
-    match (v1, v2) with
-    | V.Val (Constant.Concrete (ASLScalar.S_BitVector bv)), v
-      when Asllib.Bitvector.is_zeros bv ->
-        return v
-    | v, V.Val (Constant.Concrete (ASLScalar.S_BitVector bv))
-      when Asllib.Bitvector.is_zeros bv ->
-        return v
-    | _ -> M.op Op.Or v1 v2
-
-  let boolop herdop shortcut v1 v2 =
-    match (v1, v2) with
-    | V.Val (Constant.Concrete (ASLScalar.S_Bool b)), v
-    | v, V.Val (Constant.Concrete (ASLScalar.S_Bool b)) ->
-        return (shortcut b v)
-    | _ -> M.op herdop v1 v2
-
-  let concat v1 v2 =
-    match (v1, v2) with
-    | V.Val (Constant.Concrete (ASLScalar.S_BitVector bv)), v
-      when Asllib.Bitvector.length bv = 0 ->
-        return v
-    | v, V.Val (Constant.Concrete (ASLScalar.S_BitVector bv))
-      when Asllib.Bitvector.length bv = 0 ->
-        return v
-    | _ -> M.op (Op.ArchOp ASLOp.Concat) v1 v2
-
-  let is_valid_trailing_bits z =
-    let open Z in
-    fits_int z && match to_int z with 1 | 2 | 4 | 8 -> true | _ -> false
-
-  let binop_mod v1 v2 =
-    match (v1, v2) with
-    | ( (V.Val Constant.(Symbolic _) | V.Var _),
-        V.Val (Constant.Concrete (ASLScalar.S_Int z)) )
-      when is_valid_trailing_bits z ->
-        return V.zero
-    | _ -> M.op Op.Rem v1 v2
-
-  let binop =
-    let open AST in
-    let v_true = V.Val (Constant.Concrete (ASLScalar.S_Bool true))
-    and v_false = V.Val (Constant.Concrete (ASLScalar.S_Bool false)) in
-    function
-    | `AND -> M.op Op.And
-    | `BAND -> boolop Op.And (fun b v -> if b then v else v_false)
-    | `BEQ -> M.op Op.Eq
-    | `BOR -> boolop Op.Or (fun b v -> if b then v_true else v)
-    | `DIV -> M.op Op.Div
-    | `MOD -> binop_mod
-    | `DIVRM -> M.op (Op.ArchOp ASLOp.Divrm)
-    | `XOR -> M.op Op.Xor
-    | `EQ -> M.op Op.Eq
-    | `GT -> M.op Op.Gt
-    | `GE -> M.op Op.Ge
-    | `LT -> M.op Op.Lt
-    | `LE -> M.op Op.Le
-    | `SUB -> M.op Op.Sub
-    | `MUL -> M.op Op.Mul
-    | `NE -> M.op Op.Ne
-    | `OR -> logor
-    | `ADD -> M.op Op.Add
-    | `SHL -> M.op Op.ShiftLeft
-    | `SHR -> M.op Op.ShiftRight
-    | `BV_CONCAT -> concat
-    | `BIC -> M.op Op.AndNot2
-    | `STR_CONCAT -> M.op (Op.ArchOp ASLOp.StringConcat)
-    | `POW -> M.op (Op.ArchOp ASLOp.Pow)
-    | (`IMPL | `RDIV) as op ->
+  let binop op =
+    GraphSem.BackendOps.binop
+      ~unsupported:(fun op ->
         Warn.fatal "ASL operation %s not yet implemented in aslgraph7."
-          (Asllib.PP.binop_to_string op)
+          (Asllib.PP.binop_to_string op))
+      op
 
-  let unop op =
-    let open AST in
-    match op with
-    | BNOT -> M.op1 (Op.ArchOp1 ASLOp.BoolNot)
-    | NEG -> M.op Op.Sub V.zero
-    | NOT -> M.op1 Op.Inv
-
-  let ternary = function
-    | V.Val (Constant.Concrete (ASLScalar.S_Bool true)) -> fun m1 _ -> m1 ()
-    | V.Val (Constant.Concrete (ASLScalar.S_Bool false)) -> fun _ m2 -> m2 ()
-    | V.Val (Constant.Concrete _) as v ->
-        Warn.fatal "ASL type error: got %s for a ternary." (V.pp_v v)
-    | v ->
-        fun m1 m2 ->
-          let* v1 = m1 () and* v2 = m2 () in
-          M.op3 Op.If v v1 v2
+  let ternary v =
+    GraphSem.BackendOps.ternary
+      ~invalid_condition:(fun v ->
+        Warn.fatal "ASL type error: got %s for a ternary." (V.pp_v v))
+      v
 
   let reg_of_scope_id x scope =
     match (x, scope) with
@@ -634,64 +479,6 @@ module GraphBackend = struct
 
   let on_write_identifier = on_access_identifier Dir.W
   let on_read_identifier = on_access_identifier Dir.R
-
-  let create_vector li =
-    let li = List.map freeze_constant li in
-    return (V.Val (Constant.ConcreteVector li))
-
-  let create_record li =
-    let record =
-      List.to_seq li
-      |> Seq.map (fun (x, v) -> (x, as_constant v))
-      |> StringMap.of_seq
-    in
-    return (V.Val (Constant.ConcreteRecord record))
-
-  let create_exception = create_record
-
-  let freeze = function V.Val c -> V.Val c | V.Var i -> V.Val (V.freeze i)
-
-  let unfreeze = function
-    | V.Val (Constant.Frozen i) -> return (V.Var i)
-    | v -> return v
-
-  let get_index i v = M.op1 (Op.ArchOp1 (ASLOp.GetIndex i)) v >>= unfreeze
-  let set_index i v vec = M.op (Op.ArchOp (ASLOp.SetIndex i)) vec (freeze v)
-
-  let get_field name v =
-    M.op1 (Op.ArchOp1 (ASLOp.GetField name)) v >>= unfreeze
-
-  let set_field name v record =
-    M.op (Op.ArchOp (ASLOp.SetField name)) record (freeze v)
-
-  let read_from_bitvector ~loc:_ positions bvs =
-    let positions = Asllib.ASTUtils.slices_to_positions v_as_int positions in
-    M.op1 (Op.ArchOp1 (ASLOp.BVSlice positions)) bvs
-
-  let write_to_bitvector positions w v =
-    let positions = Asllib.ASTUtils.slices_to_positions v_as_int positions in
-    M.op (Op.ArchOp (ASLOp.BVSliceSet positions)) v w
-
-  let concat_bitvectors bvs =
-    let bvs =
-      List.filter
-        (function
-          | V.Val (Constant.Concrete (ASLScalar.S_BitVector bv)) ->
-              Asllib.Bitvector.length bv > 0
-          | _ -> true)
-        bvs
-    in
-    match bvs with
-    | [] -> return (V.Val (Constant.Concrete ASLScalar.empty))
-    | [ x ] -> return x
-    | h :: t ->
-        List.fold_left
-          (fun acc v ->
-            let* acc = acc in
-            M.op (Op.ArchOp ASLOp.Concat) acc v)
-          (return h) t
-
-  let bitvector_length v = M.op1 (Op.ArchOp1 ASLOp.BVLength) v
 
   let bind_data = M.asl_data
   let bind_seq = M.asl_seq
@@ -1014,7 +801,7 @@ module GraphBackend = struct
 end
 
 module GraphInterpreter =
-  Asllib.Interpreter.Make (GraphBackend) (GraphInterpreterConfig)
+  Asllib.Interpreter.Make (GraphBackend) (GraphSem.ASLInterpreterConfig)
 
 module PrettyPrinter = Pretty.Make (GraphSem)
 module TH = Test_herd.Make (GraphSem.A)
@@ -1354,8 +1141,8 @@ let main () =
     |> Asllib.Builder.with_stdlib
     |> Asllib.Builder.with_primitives GraphBackend.primitive_specs
   in
-  let ast, static_env = TypeCheck.type_check_ast ast in
-  let main_name = TypeCheck.find_main static_env in
+  let ast, static_env = GraphSem.TypeCheck.type_check_ast ast in
+  let main_name = GraphSem.TypeCheck.find_main static_env in
   let basename = Misc.filebase (Filename.basename input) in
   let test =
     {
