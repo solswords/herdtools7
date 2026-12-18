@@ -1,0 +1,16 @@
+var _SP_EL0: bits(64) = '0000000000000000000000000000000000000000000000000000000000001000';
+var _PC: bits(64) = '0000000000000000000000000000000000000000000000000000000000000011';
+var RESADDR: bits(64) = '0000000000000000000000000000000000000000000000000000000000010000';
+
+func is_eight(x: bits(64)) => boolean
+begin
+    return UInt(x) == 8;
+end;
+
+func main() => integer
+begin
+    if is_eight(_SP_EL0) then
+        _PC = RESADDR;
+    end;
+    return 0;
+end;
