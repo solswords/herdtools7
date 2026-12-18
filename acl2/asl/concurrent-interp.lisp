@@ -97,8 +97,10 @@ Initially nil; cleared on call entry and when pending slots are consumed.")
    (parts fragment-list "Scratch result of expression-list evaluation. On normal completion
 there is one fragment per expression; the empty-list case sets it to nil. Call evaluation
 saves the parameter parts before evaluating ordinary arguments, and a syntactic tuple
-return uses the parts to write its slots. Outside these handoffs it can retain an earlier
-list, including after a consumer has used it.")
+return uses the parts to write its slots. Preparing a destructuring assignment
+instead saves one selector fragment per leaf, including discards, in assignment
+order. The write traversal consumes these after all selectors have been evaluated.
+Outside these handoffs the list can be stale.")
    (arguments fragment-list "Ordinary actual-expression fragments staged by the caller after
 evaluating both actual lists. Call entry saves them for the callee and clears this field.
 A direct subprogram invocation on a fresh context has no actual-expression fragments;
@@ -317,6 +319,48 @@ labels each write with its field value from the updated record.</p>"
           :otherwise (graph-context-fix context)))
       :otherwise (graph-context-fix context))))
 
+(define graph-target-parts ((target prepared-lexpr-p) (context graph-context-p))
+  :returns (parts fragment-list-p)
+  (if (prepared-lexpr_desc-case (prepared-lexpr->desc target) :prle_destructuring)
+      (graph-context->parts context)
+    (list (graph-context->fragment context))))
+
+(define graph-selector-outputs ((parts fragment-list-p))
+  :returns (ids acl2::nat-listp)
+  (if (atom parts) nil
+    (append (execution-fragment->outputs (car parts))
+            (graph-selector-outputs (cdr parts)))))
+
+(define graph-begin-target ((target prepared-lexpr-p) (outputs acl2::nat-listp)
+                            (context graph-context-p))
+  :returns (new-context graph-context-p)
+  ;; The caller retains the actual nodes. Share RHS sources across projections,
+  ;; but consume a selector fragment only at a leaf of the target tree.
+  (b* ((parts (graph-context->parts context))
+       (leaf (not (prepared-lexpr_desc-case (prepared-lexpr->desc target) :prle_destructuring)))
+       (selectors (and leaf (consp parts) (execution-fragment->outputs (car parts)))))
+    (change-graph-context context
+      :parts (if leaf (cdr parts) parts)
+      :fragment (make-execution-fragment :outputs (append selectors outputs)))))
+
+(define graph-order-later-selectors ((context graph-context-p))
+  :returns (new-context graph-context-p)
+  ;; In (i, a[[i]]) = ... the second target uses the old i. Its read
+  ;; precedes the first write without supplying the value written there.
+  (b* (((execution-fragment g) (graph-context->fragment context))
+       (later (graph-selector-outputs (graph-context->parts context)))
+       ((unless (and later g.nodes)) (graph-context-fix context))
+       (edges (graph-cross-edges later :aslpo
+                                 (graph-write-nodes g.nodes))))
+    (graph-set-fragment context (change-execution-fragment g :edges (append edges g.edges))))
+  :prepwork
+  ((define graph-write-nodes ((nodes graph-nodes-p))
+     :returns (writes graph-nodes-p)
+     (cond ((atom nodes) nil)
+           ((eq (graph-node->direction (car nodes)) :write)
+            (cons (graph-node-fix (car nodes)) (graph-write-nodes (cdr nodes))))
+           (t (graph-write-nodes (cdr nodes)))))))
+
 (defines graph-prepared-write
   (define graph-prepared-write ((lx prepared-lexpr-p) (env env-p) (updated env-p)
                                 (rhs val-p) (context graph-context-p))
@@ -358,8 +402,11 @@ labels each write with its field value from the updated record.</p>"
          ((unless (eval_result-case result :ev_normal)) (graph-context-fix context))
          (updated (ev_normal->res result))
          (prior (graph-context->fragment context))
-         (context (graph-set-fragment context (make-execution-fragment :outputs outputs)))
+         (context (graph-begin-target (car targets) outputs context))
          (context (graph-prepared-write (car targets) env updated (car values) context))
+         (context (if (prepared-lexpr_desc-case (prepared-lexpr->desc (car targets)) :prle_destructuring)
+                      context
+                    (graph-order-later-selectors context)))
          (context (graph-prepend-fragment prior :aslpo context)))
       (graph-prepared-writes (cdr targets) (cdr values) updated outputs context)))
   :verify-guards nil
@@ -369,9 +416,13 @@ labels each write with its field value from the updated record.</p>"
 (define graph-assign-prepared ((target prepared-lexpr-p) (env env-p) (updated env-p)
                                (val val-p) (rhs execution-fragment-p) (context graph-context-p))
   :returns (new-context graph-context-p)
-  (b* ((preparation (graph-context->fragment context))
-       (context (graph-prepared-write target env updated val (graph-set-fragment context rhs))))
-    (graph-prepend-fragment preparation :asldata context)))
+  :short "Combine the selector, replacement and old storage as inputs to the write."
+  (b* ((inputs (compose-fragments (graph-context->fragment context) nil rhs))
+       ;; Destructuring distributes the saved selectors at the leaves.
+       (inputs (if (prepared-lexpr_desc-case (prepared-lexpr->desc target) :prle_destructuring)
+                   (change-execution-fragment inputs :outputs (execution-fragment->outputs rhs))
+                 inputs)))
+    (graph-prepared-write target env updated val (graph-set-fragment context inputs))))
 
 (defmacro with-graph-composition (label body)
   ;; (:on-normal label) forwards the failing premise's fragment on abrupt exit.

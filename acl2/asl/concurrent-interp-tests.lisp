@@ -612,8 +612,7 @@
 
 (assert-event (run-graph-test-throwing-operand))
 
-;; The RHS and old array are parallel inputs. Preparation orders the index
-;; before both inputs even though the interpreter evaluates the RHS first.
+;; Index, RHS and old array are independent inputs to the write.
 (local
  (define graph-test-indexed-storage (orac)
    (b* ((pos *dummy-position*)
@@ -633,8 +632,7 @@
                            (graph-node 0 :read :global "a" (v_int 7))
                            (graph-node 2 :read :global "array" (v_array (list (v_int 2))))
                            (graph-node 3 :write :global "array" (v_array (list (v_int 7))))))
-              (acl2::set-equiv g.edges '((1 :asldata 0) (1 :asldata 2) (1 :aslpo 3)
-                                   (0 :asldata 3) (2 :asldata 3)))
+              (acl2::set-equiv g.edges '((1 :asldata 3) (0 :asldata 3) (2 :asldata 3)))
               (equal g.outputs '(3)))
          orac))))
 
@@ -642,6 +640,60 @@
          (with-local-stobj orac
            (mv-let (ok orac) (graph-test-indexed-storage orac) ok))))
 (assert-event (run-graph-test-indexed-storage))
+
+;; Prepare both indices before overwriting i. A discard still occupies
+;; a target position. Only the matching selector supplies each array write.
+(local
+ (define graph-test-selector-routing ((nested booleanp) orac)
+   (b* ((pos *dummy-position*)
+        (env (graph-test-env :dev))
+        (env (declare_local_identifier env "i" (v_int 0)))
+        (env (declare_local_identifier env "j" (v_int 1)))
+        (arr (v_array (list (v_int 0) (v_int 0))))
+        (env (declare_local_identifier env "x" arr))
+        (env (declare_local_identifier env "y" arr))
+        (x (lexpr (le_setarray (lexpr (le_var "x") pos) (expr (e_var "i") pos)) pos))
+        (y (lexpr (le_setarray (lexpr (le_var "y") pos) (expr (e_var "j") pos)) pos))
+        (i (lexpr (le_var "i") pos))
+        (skip (lexpr (le_discard) pos))
+        ;; Surface syntax is flat. Exercise the recursive AST directly:
+        ;; ((i, (-, x[[i]])), y[[j]]) must leave j for the outer sibling.
+        (inner (lexpr (le_destructuring (list skip x)) pos))
+        (targets (if nested
+                     (list (lexpr (le_destructuring (list i inner)) pos) y)
+                   (list i skip x y)))
+        (one (int-literal-expr 1))
+        (two (int-literal-expr 2))
+        (three (int-literal-expr 3))
+        (four (int-literal-expr 4))
+        (pair (expr (e_tuple (list two three)) pos))
+        (values (if nested
+                    (list (expr (e_tuple (list one pair)) pos) four)
+                  (list one two three four)))
+        (stmt (stmt (s_assign (lexpr (le_destructuring targets) pos)
+                              (expr (e_tuple values) pos)) pos))
+        (context (initial-graph-context))
+        ((mv result orac context) (eval_stmt-graph env stmt :clk 20))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case result :ev_normal)
+              (not (graph-context->parts context))
+              (equal (nth 4 g.nodes)
+                     (graph-node 4 :write :entry "x" (v_array (list (v_int 3) (v_int 0)))))
+              (equal (nth 6 g.nodes)
+                     (graph-node 6 :write :entry "y" (v_array (list (v_int 0) (v_int 4)))))
+              (acl2::set-equiv g.edges
+                               '((0 :aslpo 2) (1 :aslpo 2)
+                                 (2 :aslpo 3) (2 :aslpo 4) (1 :aslpo 4)
+                                 (0 :asldata 4) (3 :asldata 4)
+                                 (4 :aslpo 5) (4 :aslpo 6)
+                                 (1 :asldata 6) (5 :asldata 6))))
+         orac))))
+
+(local (define run-graph-test-selector-routing ((nested booleanp))
+         (with-local-stobj orac
+           (mv-let (ok orac) (graph-test-selector-routing nested orac) ok))))
+(assert-event (run-graph-test-selector-routing nil))
+(assert-event (run-graph-test-selector-routing t))
 
 (local
  (define graph-test-global-initializers (orac)

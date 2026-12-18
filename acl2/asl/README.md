@@ -372,9 +372,11 @@ milestones. [ASL rules](../../asllib/doc/asl.spec) · [Herd ASL backend](../../h
    produces a write in the shared global scope.
 
    On the prepared-target path, indices and slice bounds are evaluated once.
-   Their outputs data-order the assignment fragment. The replacement value
-   and reads of the old container supply the recursive write. Destructuring
-   uses the environment from each preceding write. Collection field accesses
+   Their outputs, the replacement value and the old container reads
+   independently supply the write. Destructuring saves a selector fragment
+   per target, including empty slots for discards. Later selectors precede
+   earlier writes by program order, and each write uses the environment
+   from the preceding update. Collection field accesses
    use individual global names such as `bank.lo`. Each write carries the individual field value installed by the storage update.
 5. **Primitive contract and concrete replay.** Raw loads and native value-returning
    primitives now write a callee return slot for normal call consumption. Full

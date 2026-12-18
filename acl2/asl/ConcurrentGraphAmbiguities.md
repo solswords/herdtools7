@@ -167,7 +167,11 @@ end;
 
 #### Analysis
 
-**The written value is the whole updated array, which depends on both reads.**  On the other hand, the value returned by the array read can't be affected by the index read.
+**The whole-array write consumes both inputs.** The [definition of data dependency](../../asllib/doc/Semantics.tex#L219) describes one effect handing its data to another. Here the [array update](../../asllib/doc/asl.spec#L3446) reads the whole array from a fixed location. The index determines which element `set_index` replaces. The read would need the index if it accessed an individually addressed element. With a whole-array read, changing the index leaves both the location and the value read unchanged.
+
+Herd's path through the array read preserves reachability from the index to the write. This can suffice for a consumer computing transitive closure. But the intermediate edge also introduces dependencies into other computations. For example, in `a[[i]] = next();`, let `next` assign 1 to global `i` and return 7. The index read observes 1. Herd gives that read a data edge back to the write of 1 inside `next`. The [ordinary assignment rule](../../asllib/doc/asl.spec#L9112) also produces that edge because the right-hand graph is part of `g3`.
+
+For a single destination, combining the selector graph with the replacement graph in parallel before applying the update would send both directly to the write along with the old array. For destructuring, each selector should travel with its own destination. Preparing all destinations before any writes still matters when an earlier target overwrites a later target's index.
 
 ### An event-free right operand can retain an earlier output
 

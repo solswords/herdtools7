@@ -369,6 +369,14 @@ Run this group with `python3 run.py cases/storage-*.asl`. The fixtures use
 readbacks, untouched siblings, or saved copies to expose partial writes. The
 index helper leaves a call frame in the graph each time it runs.
 
+The current ACL2 prepared assignment rule routes index and slice inputs
+directly to the updated storage write. Herd also makes them feed reads in
+the update and RHS. These intentional differences are covered by the
+[assignment analysis](../ConcurrentGraphAmbiguities.md#ordered-data-composition-targets-the-inputs-of-the-right-graph).
+Run `python3 run.py --architectural architectural/indexed-load.asl` to
+see the effect after CAT projection. Both loads feed the store, but Herd
+also gives the index load a data edge to the independent payload load.
+
 | Fixtures (under `cases/`) | What they exercise |
 | --- | --- |
 | `storage-global-*` | Chained initializers, a global read inside an initializer call, and an array argument retained across a callee write to the source global. |
@@ -376,6 +384,8 @@ index helper leaves a call frame in the graph each time it runs.
 | `storage-record-*`, `storage-collection-*`, `storage-accessor-bitfield` | Equal-valued constructor inputs in reversed field order, record copies, reversed multi-field readback with unequal widths, preserved siblings, slices nested inside fields, and a bitfield update through a getter and setter. Collection field locations are compared individually. |
 | `storage-slice-*` | Computed ranges and widths, signed integer slicing, disjoint and repeated bit positions, overlapping writes, out-of-range slices, and zero-width reads starting inside and just past the word. |
 | `storage-destructure-prepared-index`, `storage-discard-evaluates-rhs` | An earlier tuple destination changes the variable used by a later index. A discarded assignment has an observable RHS call. |
+| `storage-two-target-indices`, `storage-mixed-target-selectors` | Independent destinations, an intervening discard, and an earlier write to the old index. Each selector supplies only the corresponding write. |
+| `storage-index-after-call` | An RHS function writes the global used as the index. The index observes the new value. Herd adds a backward data edge to the function's write. |
 | `storage-pattern-range-endpoints`, `storage-*-type*` | Inclusive and reversed ranges, dynamic integer bounds, and a failed tuple type check in a discarded component. The two `storage-*-all-bounds` cases put a matching alternative first so that reads from later alternatives remain observable. |
 
 For the four invalid array accesses, the out-of-range bit read, and the
