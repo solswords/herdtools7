@@ -43,12 +43,13 @@ type args = {
   mutable output : string option;
   mutable stdout : bool;
   mutable raw_records : bool;
+  mutable cat_records : bool;
   mutable version : [ `ASLv0 | `ASLv1 ];
   mutable mode : graph_mode;
 }
 
 let default_args () =
-  { inputs = []; output = None; stdout = false; raw_records = false; version = `ASLv1; mode = Raw }
+  { inputs = []; output = None; stdout = false; raw_records = false; cat_records = false; version = `ASLv1; mode = Raw }
 
 let parse_args () =
   let args = default_args () in
@@ -71,6 +72,8 @@ let parse_args () =
         ("-1", Arg.Unit (fun () -> args.version <- `ASLv1), " Parse input as ASLv1 (default).");
         ("-o", Arg.String (fun s -> args.output <- Some s), "FILE Write dot output to FILE.");
         ("--stdout", Arg.Unit (fun () -> args.stdout <- true), " Write dot output to stdout.");
+        ("--cat-records", Arg.Unit (fun () -> args.raw_records <- true; args.cat_records <- true),
+         " Include asl.cat judgement and shown sets and relations in candidate records.");
         ("--raw-records", Arg.Unit (fun () -> args.raw_records <- true),
          " Print raw events and relations as tab-separated records on stdout.");
         ( "--mode",
@@ -204,6 +207,23 @@ let enabled_variant = function
   | Variant.ASL | Variant.Deps | Variant.ASLType `TypeCheck -> true
   | _ -> false
 
+let with_errors f =
+  try f ()
+  with
+  | Arg.Bad msg ->
+      eprintf "aslgraph7: %s\n%!" msg;
+      exit 2
+  | Arg.Help msg ->
+      printf "%s%!" msg;
+      exit 0
+  | Misc.UserError msg | Misc.Fatal msg ->
+      eprintf "%s\n%!" msg;
+      exit 1
+
+(* Configure shown relations before instantiating the semantics modules. *)
+let args = with_errors parse_args
+let cat_relations = ["aarch64_iico_data"; "aarch64_iico_ctrl"; "aarch64_iico_order"]
+
 module Config = struct
   let verbose = 0
   let optace = OptAce.False
@@ -276,7 +296,8 @@ module Config = struct
     let noid = StringSet.empty
     let symetric = StringSet.empty
     let classes = None
-    let showraw = StringSet.empty
+    let showraw =
+      if args.cat_records then StringSet.of_list cat_relations else StringSet.empty
     let extrachars = 0.0
     let shift = [||]
     let ptscale = 3.0
@@ -1008,6 +1029,32 @@ let projected_data_fallback keep es rfm =
   in
   GraphSem.E.EventRel.restrict_domains keep_src keep data
 
+(* Dump the actual CAT bindings before the DOT projection adds fallback
+   dependencies or filters events. Preserve even empty sets and relations. *)
+let write_cat_records valid sets rels =
+  let module E = GraphSem.E in
+  printf "CAT %s\n" (if valid then "allowed" else "forbidden");
+  if valid then begin
+    List.iter (fun name ->
+      let events = match StringMap.find_opt name sets with
+        | Some s -> s
+        (* Herd prints polymorphic Empty as an empty relation. *)
+        | None when List.mem_assoc name rels && E.EventRel.is_empty (List.assoc name rels) ->
+            E.EventSet.empty
+        | None -> Warn.fatal "Missing CAT set %s" name
+      in
+      printf "SET %s" name;
+      E.EventSet.iter (fun e -> printf " %d" e.E.eiid) events;
+      printf "\n")
+      ["AArch64"; "AArch64_Finals"; "AArch64_ADDR"; "AArch64_DATA"; "AArch64_BCC"];
+    List.iter (fun name ->
+      let edges = List.assoc name rels in
+      printf "REL %s" name;
+      E.EventRel.iter (fun (a,b) -> printf " %d %d" a.E.eiid b.E.eiid) edges;
+      printf "\n")
+      cat_relations
+  end
+
 let project_output test (cs, es) =
   let es = materialize_po es in
   match GraphMem.solve_regs test es cs with
@@ -1037,9 +1084,13 @@ let project_output test (cs, es) =
       let _, po = es.GraphSem.E.po in
       let conc = GraphSem.{ conc_zero with str = es; rfmap = rfm; po; partial_po } in
       let kfail _ = None
-      and ksuccess conc _fs (out_sets, out_show) _flags ~check_result:_ _acc =
+      and ksuccess conc _fs (out_sets, out_show) _flags ~check_result _acc =
         let out_sets = Lazy.force out_sets
         and out_show = Lazy.force out_show in
+        if args.cat_records then begin
+          write_cat_records (CheckResult.is_valid check_result) out_sets out_show;
+          Some { constraints = ""; es; rfm = Some rfm }
+        end else
         let shown =
           match StringMap.find_opt "AArch64" out_sets with
           | Some events -> events
@@ -1096,7 +1147,7 @@ let run_raw_entry static_env main_name ast =
 
 (* Read the semantic relations directly. DOT materializes a display order
    from instruction indices and can elide edges during rendering. *)
-let write_raw_records index (outcome, cs, es) =
+let write_raw_records test index (outcome, cs, es) =
   let module E = GraphSem.E in
   printf "candidate\t%d\n" index;
   (match outcome with
@@ -1127,10 +1178,11 @@ let write_raw_records index (outcome, cs, es) =
   edges "data" es.E.intra_causality_data;
   edges "ctrl" es.E.intra_causality_control;
   edges "order" es.E.intra_causality_order;
+  if args.cat_records && Option.is_none (project_output test (cs,es)) then
+    printf "CAT unsolved\n";
   printf "end\n"
 
 let main () =
-  let args = parse_args () in
   let input = List.hd args.inputs in
   let version : Asllib.Builder.version_selector =
     match args.version with `ASLv0 -> `ASLv0 | `ASLv1 -> `ASLv1
@@ -1177,7 +1229,7 @@ let main () =
   if args.raw_records then begin
     match GraphSem.M.get_outputs_with_values
             (run_raw_entry static_env main_name ast) with
-    | executions -> check_consumed (); List.iteri write_raw_records executions
+    | executions -> check_consumed (); List.iteri (write_raw_records test) executions
     | exception Asllib.Error.ASLException error ->
         let open Asllib.Error in
         (match ErrorCode.of_error error with
@@ -1231,15 +1283,4 @@ let main () =
             eprintf "wrote %s\n%!" path)
           (List.combine outputs paths)
 
-let () =
-  try main ()
-  with
-  | Arg.Bad msg ->
-      eprintf "aslgraph7: %s\n%!" msg;
-      exit 2
-  | Arg.Help msg ->
-      printf "%s%!" msg;
-      exit 0
-  | Misc.UserError msg | Misc.Fatal msg ->
-      eprintf "%s\n%!" msg;
-      exit 1
+let () = with_errors main

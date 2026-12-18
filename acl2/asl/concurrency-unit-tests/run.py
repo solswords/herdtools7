@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare concrete ACL2 and raw Herd event graphs for small ASL programs."""
+"""Compare raw or architectural ACL2 and Herd event graphs for small ASL programs."""
 import argparse
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -61,10 +61,12 @@ def reachability(edges):
     return result
 
 
-def compare(acl, herd):
+def compare(acl, herd, *, architectural=False):
     # Herd's partial_po includes intrinsic ordering, including data binds.
     # ACL2 labels the generating constraints po, data, or ctrl.
     def relations(g, is_acl):
+        if architectural:
+            return g.edges
         order = {(a, b) for a, r, b in g.edges if is_acl or r == "po"}
         return ({(a, r, b) for a, r, b in g.edges if r != "po"}
                 | {(a, "before", b) for a, b in reachability(order)})
@@ -213,8 +215,8 @@ def herd_aggregate(text):
     return value
 
 
-def herd_result(binary, source, output=None, *, concrete=False, reads=(), arbitrary=(), oracle=None):
-    command = [binary, "--raw-records"]
+def herd_result(binary, source, output=None, *, concrete=False, reads=(), arbitrary=(), oracle=None, architectural=False):
+    command = [binary, "--cat-records" if architectural else "--raw-records"]
     if oracle is not None:
         command.append("--acl2-oracle")
         for word in oracle:
@@ -451,10 +453,15 @@ def acl_result(args, source, tmp, reads, oracle=None):
     if not isinstance(oracle, list) or any(type(v) is not int for v in oracle):
         raise ValueError("oracle replay requires a list of integers")
     words = " ".join(map(str, oracle))
+    cat_driver = cat_call = ""
+    if args.architectural:
+        cat_driver = f'(ld {lisp_string(HERE / "cat-driver.lsp")} :ld-error-action :error)'
+        cat_call = "(- (or (eval_result-case res :ev_error) (unit-cat context)))"
     script = f'''
 (include-book "portcullis")
 (in-package "ASL")
 (ld {lisp_string(HERE / "driver.lsp")} :ld-error-action :error)
+{cat_driver}
 (read-ast-file-into-globals {lisp_string(ast)})
 (set-inhibit-output-lst (quote (warning)))
 (acl2::set-fmt-hard-right-margin 1000 state)
@@ -462,9 +469,10 @@ def acl_result(args, source, tmp, reads, oracle=None):
 (b* ((orac (acl2::update-oracle-mode 3 orac))
      (orac (acl2::update-oracle-st (quote ({words} :replay-end)) orac))
      (- (cw "~%UNIT-BEGIN~%"))
-     ((mv res orac) (unit-run (@ :static-env) (@ :ast) orac))
+     ((mv res orac ?context) (unit-run (@ :static-env) (@ :ast) orac))
      (- (or (equal (acl2::oracle-st orac) '(:replay-end))
             (cw "ORACLE-LENGTH-MISMATCH~%")))
+     {cat_call}
      (- (unit-print-outcome res))
      (- (cw "UNIT-END~%")))
   (mv nil orac))
@@ -570,15 +578,81 @@ def acl_graph(lines):
     return g
 
 
-def compare_results(acl, herd, reads, body, bindings=None, *, concrete=False):
+CAT_SETS = {"AArch64", "AArch64_Finals", "AArch64_ADDR", "AArch64_DATA", "AArch64_BCC"}
+CAT_RELS = {"aarch64_iico_data", "aarch64_iico_ctrl", "aarch64_iico_order"}
+CAT_OUTPUTS = {("SET", name) for name in CAT_SETS} | {("REL", name) for name in CAT_RELS}
+
+
+def split_cat(records):
+    start = next((i for i, line in enumerate(records) if line.startswith("CAT ")), None)
+    if start is None or records[start] not in ("CAT allowed", "CAT forbidden"):
+        raise ValueError(f"missing or failed CAT evaluation: {records[start:] if start is not None else ''}")
+    if records[start] == "CAT forbidden":
+        return records[:start], None
+    bindings = {}
+    for line in records[start+1:]:
+        kind, name, *fields = line.split()
+        if name in bindings or (kind, name) not in CAT_OUTPUTS:
+            raise ValueError(f"unexpected CAT output: {line}")
+        ids = list(map(int, fields))
+        if kind == "REL" and len(ids) % 2:
+            raise ValueError(f"incomplete relation: {line}")
+        bindings[name] = set(ids) if kind == "SET" else set(zip(ids[::2], ids[1::2]))
+    missing = (CAT_SETS | CAT_RELS) - bindings.keys()
+    if missing:
+        raise ValueError(f"missing CAT bindings: {sorted(missing)}")
+    return records[:start], bindings
+
+
+def projection(raw, bindings):
+    # Relations can mention branches removed by the final redefinition of
+    # AArch64. Include every referenced event and mark membership separately.
+    edges = {(a, name, b) for name in CAT_RELS for a, b in bindings[name]}
+    ids = set().union(*(bindings[name] for name in CAT_SETS))
+    ids.update(i for a, _, b in edges for i in (a, b))
+    graph = Graph(edges=edges)
+    for i in ids:
+        if i not in raw.nodes:
+            raise ValueError(f"unknown event {i} in CAT output")
+        node = raw.nodes[i]
+        if node[1] == "@global":
+            # ASLSem converts architectural bitvectors to unsigned integers
+            # and prints architecture names for runtime register accesses.
+            name = {"SP": "_SP_EL0", "PC": "_PC", "Res": "RESADDR"}.get(node[3], node[3])
+            value = node[4]
+            if isinstance(value, tuple) and type(value[0]) is int:
+                width, bits = value
+                if width != 64:
+                    raise ValueError(f"unexpected register width for {name}: {width}")
+                value = bits
+            node = (*node[:3], name, value)
+        memberships = tuple(sorted(name for name in CAT_SETS if i in bindings[name]))
+        graph.add(i, (*node, memberships))
+    return graph
+
+
+def compare_results(acl, herd, reads, body, bindings=None, *, concrete=False, architectural=False):
     a_result, a_records = acl
     h_result, h_records = herd
     if a_result != h_result:
         return f"outcome ACL2 {a_result}; Herd {h_result}"
     if a_result.kind == "error":
         return None
+    if architectural:
+        a_records, left = split_cat(a_records)
+        h_records, right = split_cat(h_records)
     a = acl_graph(a_records)
-    h = herd_graph(h_records, reads, bindings, concrete=concrete)
+    # Concrete aslgraph already checks consumption at execution time.
+    # A discard may consume a value yet drop the load from the graph.
+    # Compare the actual projected access labels in that case.
+    h = herd_graph(h_records, None if architectural and concrete else reads,
+                   bindings, concrete=concrete)
+    if architectural:
+        if left is None or right is None:
+            if left is right:
+                return None
+            return ("ACL2" if left is None else "Herd") + " alone rejected the graph at asl_determinism"
+        return compare(projection(a, left), projection(h, right), architectural=True)
     return compare(a.body(), h.body()) if body and a_result.kind == "normal" else compare(a, h)
 
 
@@ -608,13 +682,13 @@ def run_case(index, source, args, root):
             a = acl_result(args, source.resolve(), Path(tmp), reads, replay.get("oracle"))
             h = herd_result(args.aslgraph, source.resolve(),
                            Path(tmp) / "herd.tsv" if args.keep_output else None,
-                           concrete=concrete, reads=reads, arbitrary=arbitrary,
+                           architectural=args.architectural, concrete=concrete, reads=reads, arbitrary=arbitrary,
                            oracle=replay.get("oracle", reads) if unified else None)
         differences = []
         for candidate in h:
             try:
                 diff = compare_results(a, candidate, None if unified else reads, args.body, None if concrete else bindings,
-                                       concrete=concrete)
+                                       concrete=concrete, architectural=args.architectural)
             except InconsistentCandidate:
                 continue
             if diff is None:
@@ -633,7 +707,9 @@ def run_case(index, source, args, root):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("files", nargs="*", type=Path)
-    p.add_argument("--body", action="store_true", help="compare the induced graph without main's return slot")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--architectural", action="store_true", help="compare all eight asl.cat outputs")
+    modes.add_argument("--body", action="store_true", help="compare the induced graph without main's return slot")
     p.add_argument("--keep-output", action="store_true",
                    help="retain per-case files in a new directory under the current directory")
     p.add_argument("--acl2", default=os.getenv("ACL2", str(ROOT.parent / "acl2/saved_acl2")))
@@ -650,6 +726,9 @@ def main():
         p.error("--jobs must be at least 1")
     failures = 0
     sources = args.files or sorted((HERE / "cases").glob("*.asl"))
+    if args.architectural and not args.files:
+        sources = [f for f in sources if re.search(r"\b(?:read_memory|write_memory|_PC|_SP_EL0|RESADDR)\b", f.read_text())]
+        sources += sorted((HERE / "architectural").glob("*.asl"))
     root = None
     if args.keep_output:
         root = Path(tempfile.mkdtemp(prefix="asl-test-output-", dir=Path.cwd()))

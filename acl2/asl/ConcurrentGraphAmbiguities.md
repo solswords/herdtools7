@@ -167,7 +167,7 @@ end;
 
 #### Analysis
 
-**The specification is clear about conformance; the better representation depends on what consumes the graph.** Herd’s path through the old-array read suffices for a consumer asking whether the index precedes the write. A consumer asking which reads directly determine the new array has a reason to expect the index as well: changing it changes which element is replaced. I would retain the specified edge unless the graph contract defines an equivalence that permits its removal while preserving the relevant labeled dependencies.
+**The written value is the whole updated array, which depends on both reads.**  On the other hand, the value returned by the array read can't be affected by the index read.
 
 ### An event-free right operand can retain an earlier output
 

@@ -50,6 +50,74 @@ a semantic difference. `ERROR` reports a tool failure or unsupported input.
 Both DIFF and ERROR give a nonzero exit status. Known differences remain
 visible and fail the comparison.
 
+## Comparing architectural graphs
+
+After the normal build above, run the following from this directory with
+`cat2lisp` on PATH. Rebuild the model after editing `herd/libdir/asl.cat`.
+
+```sh
+make -C ../../cat check-asl
+python3 run.py --architectural
+python3 run.py --architectural --keep-output architectural/cast-load.asl
+```
+
+The default architectural run selects programs in `cases/` mentioning
+memory primitives or the recognized scalar register globals, plus every
+program in [architectural/](architectural/). Explicit paths override the
+selection. The ordinary raw suite still uses `cases/`. Programs using
+only local storage often project to empty graphs, although even those
+programs can fail the determinism check.
+
+Both sides run the repository's [asl.cat](../../../herd/libdir/asl.cat).
+The [ACL2 driver](cat-driver.lsp) sends the completed context to
+`cat::eval-asl-model`. Herd's `aslgraph --cat-records` solves registers
+and reports the check judgement and shown bindings before the DOT
+projection adds fallback edges. It disables transitive reduction for
+the three relations. With `--keep-output`, compare the `CAT`, `SET` and
+`REL` records in `acl2.log` and `herd.tsv`. IDs refer to the raw events
+in the same file.
+
+A rejected execution has only a judgement. For an allowed execution,
+one event bijection must preserve all five sets (`AArch64`, its finals,
+address, data and conditional-branch subsets) and all three direct
+`aarch64_iico_*` relations. Relation endpoints can include branches
+filtered out of the final `AArch64` set. The comparator retains these
+endpoints and checks set membership separately. It adds no implied
+program order. Register names SP, PC and Res correspond to `_SP_EL0`,
+`_PC` and `RESADDR`. The comparison converts their 64-bit values to
+unsigned integers. Concrete replay checks consumption in the backend,
+so a consumed load omitted from the graph can be reported as a missing
+event. Symbolic replay still needs supported constraints.
+
+### Fixtures and observed differences
+
+The `herd-*` fixtures adapt programs from
+[Herd's ASL suite](../../../herd/tests/instructions/ASL/).
+They exercise the ASL bodies with concrete values. The harness does
+not evaluate litmus final-state predicates. The adaptations of
+`write_mem`, `double-load` and `concat` use supported architectural
+globals in place of numbered register primitives. The adaptations of
+`func1`, `data-return-02` and `while1` add a load and a store to make
+the data or control path observable. In particular, the identity
+function passes a dependency through its argument, while the constant
+return breaks it.
+
+The first full concrete run covered 15 reused and 22 new programs.
+It produced 20 passes, 16 differences and one error.
+
+| Cases | Observation |
+| --- | --- |
+| Twelve allowed programs with register declarations | Herd uses local initialization scope for declaration writes. ACL2 identifies these writes as architectural by name. This can also add final writes and address sources. Removing just the initial writes and their incident edges in a diagnostic comparison made all twelve agree. The suite counts the full differences. |
+| `tuple-cycle` | Herd rejects the cycle through a shared tuple RHS at `asl_determinism`. ACL2 accepts the execution. |
+| `cast-load` | Both sides order three loads before the same-address store. Herd also gives both bound loads direct data edges to the store. ACL2 gives only the converted operand that dependency. |
+| `discard-load` | Herd consumes the replay value but drops the discarded load. ACL2 includes the access. |
+| `unmatched-catch` | The inner unmatched handler causes Herd to repeat the protected store, producing three stores in total. ACL2 produces two. |
+| `memory-write-128` | The unresolved `ToAArch64` conversion prevents a concrete value comparison. |
+
+Other cases cover repeated identical loads, overwritten equal register
+values, a shared source for address and payload, branches with empty
+arms, control through local storage, and a branch controlling a PC write.
+
 ## Full comparison after adding loop branch events
 
 The full concrete run covered 167 fixtures. It reported 141 passes, 22

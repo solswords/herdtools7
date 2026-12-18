@@ -1,7 +1,8 @@
 """Regression checks for the comparison itself."""
 import unittest
 
-from run import Graph, Outcome, compare, compare_results, herd_graph, herd_exception_fields, parse_herd_result
+from run import (Graph, Outcome, compare, compare_results, herd_graph, herd_exception_fields,
+                 parse_herd_result, projection, split_cat)
 
 
 class ComparisonTests(unittest.TestCase):
@@ -153,6 +154,44 @@ class ComparisonTests(unittest.TestCase):
     def test_missing_repeated_access(self):
         node = ("R", "main", 0, "x", 1)
         self.assertIsNotNone(compare(Graph({1: node, 2: node}), Graph({3: node})))
+
+
+class ArchitecturalTests(unittest.TestCase):
+    def bindings(self):
+        _, outputs = split_cat([
+            "CAT allowed", "SET AArch64 1 2", "SET AArch64_Finals",
+            "SET AArch64_ADDR 1", "SET AArch64_DATA 2", "SET AArch64_BCC",
+            "REL aarch64_iico_data 1 3", "REL aarch64_iico_ctrl 3 2",
+            "REL aarch64_iico_order"])
+        return outputs
+
+    def test_common_mapping_includes_hidden_branch(self):
+        read = ("R", "@global", 0, "SP", 8)
+        raw = Graph({1: read, 2: read, 3: ("branch", "", 0, "Branching", None)})
+        left = projection(raw, self.bindings())
+        self.assertIn(3, left.nodes)
+        swapped = self.bindings()
+        swapped["AArch64_ADDR"], swapped["AArch64_DATA"] = {2}, {1}
+        self.assertIsNotNone(compare(left, projection(raw, swapped), architectural=True))
+        swapped["aarch64_iico_data"] = {(2, 3)}
+        swapped["aarch64_iico_ctrl"] = {(3, 1)}
+        self.assertIsNone(compare(left, projection(raw, swapped), architectural=True))
+
+    def test_direct_relations_and_membership(self):
+        raw = Graph({i: ("R", "@global", 0, "PC", i) for i in (1, 2, 3)})
+        left = projection(raw, self.bindings())
+        for name in self.bindings():
+            changed = self.bindings()
+            changed[name] ^= {(1, 2)} if name.startswith("aarch64_") else {3}
+            self.assertIsNotNone(compare(left, projection(raw, changed), architectural=True), name)
+
+    def test_incomplete_output_and_rejection(self):
+        with self.assertRaises(ValueError):
+            split_cat(["CAT allowed", "SET AArch64"])
+        with self.assertRaises(ValueError):
+            split_cat(["CAT unsolved"])
+        rejected = (Outcome("normal"), ["CAT forbidden"])
+        self.assertIsNone(compare_results(rejected, rejected, [], False, architectural=True))
 
 
 class OutcomeTests(unittest.TestCase):

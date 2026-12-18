@@ -177,8 +177,8 @@ CAT event addresses are location indices, and the numeric value and
 instruction-index fields are placeholders. The bridge is specific to
 this model. Architectural globals follow `reg_of_scope_id` in
 [ASLSem.ml](../../herd/ASLSem.ml#L539). Other ASL variables, return slots
-and exception storage are local. The current tests check selected model
-outputs in ACL2. Comparison with Herd after CAT evaluation remains open.
+and exception storage are local. The [architectural comparison harness](concurrency-unit-tests/README.md#comparing-architectural-graphs)
+checks the judgement and all eight shown outputs against Herd.
 
 ### Current differences and coverage limits
 
