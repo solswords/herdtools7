@@ -1,11 +1,20 @@
 """Regression checks for the comparison itself."""
 import unittest
 
-from run import (Graph, Outcome, compare, compare_results, herd_graph, herd_exception_fields,
+from run import (Graph, Outcome, acl_graph, compare, compare_results, herd_graph, herd_exception_fields,
                  parse_herd_result, projection, split_cat)
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_acl2_dependency_endpoints(self):
+        nodes = ["ASL-NODE 0 R main 0 x 1", "ASL-NODE 1 W main 0 y 1",
+                 "ASL-NODE 2 R main 0 y 1", "ASL-MEMORY 3 R 1 8 0"]
+        for edge in ("1 :ASLCTRL 2", "1 :ASLDATA 3", "0 :ASLDATA 2"):
+            with self.subTest(edge=edge), self.assertRaises(ValueError):
+                acl_graph(nodes + ["ASL-EDGE " + edge])
+        acl_graph(nodes + ["ASL-EDGE 1 :ASLPO 2", "ASL-EDGE 0 :ASLDATA 3",
+                           "ASL-EDGE 0 :ASLCTRL 2"])
+
     def test_address_port_roles(self):
         nodes = {0: ("R", "main", 0, "address", 8), 1: ("R", "main", 0, "payload", 8),
                  2: ("W", "@memory", 0, 8, (8, 8))}

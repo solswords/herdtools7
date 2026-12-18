@@ -91,6 +91,9 @@ caller; ordinary call consumption or successful deferred destructuring clears th
 direct call whose destructuring targets are all variables or discards. The call saves
 and clears the flag before evaluating actuals, so nested calls consume their own results.
 The assignment then reads the selected slots and skips discarded positions.")
+   (deferred-order acl2::nat-listp "Program-order predecessors of deferred slot reads.
+Empty except between a successful deferred call and its destructuring assignment.
+These events can be writes, so they must not serve as expression outputs.")
    (return-scope "Owner of the pending return slots. The return statement saves the active
 scope here so the consumer can read the slots after the caller's scope has been restored.
 Initially nil; cleared on call entry and when pending slots are consumed.")
@@ -483,10 +486,26 @@ labels each write with its field value from the updated record.</p>"
           (change-execution-fragment combined :outputs body.outputs :explicit-outputs t)
         combined))))
 
+(define graph-use-outputs ((source execution-fragment-p) (context graph-context-p))
+  :returns (new-context graph-context-p)
+  :short "Reference an already evaluated value without copying its events."
+  (graph-set-fragment context
+    (make-execution-fragment :outputs (execution-fragment->outputs source))))
+
+(define graph-prepend-bounds ((initial execution-fragment-p) (final-bound execution-fragment-p)
+                              (context graph-context-p))
+  :returns (new-context graph-context-p)
+  ;; The index write and tests already reference their respective producers.
+  ;; Include the events once without exporting the bounds as loop results.
+  (b* ((bounds (compose-fragments initial nil final-bound)))
+    (graph-prepend-fragment
+     (change-execution-fragment bounds :outputs nil :ctrl-outputs nil) nil context)))
+
+;; A loop limit checks the execution budget. It supplies no value to the body.
 (defmacro with-loop-inputs (body)
   `(b* ((inputs (graph-context->fragment context))
         (context (graph-set-fragment context (make-execution-fragment))))
-     (graph-after result (graph-attach-inputs inputs :asldata t context) ,body)))
+     (graph-after result (graph-attach-inputs inputs :aslpo t context) ,body)))
 
 (define graph-branch ((simplep booleanp) test (value val-p) (context graph-context-p))
   :returns (new-context graph-context-p)
@@ -494,7 +513,7 @@ labels each write with its field value from the updated record.</p>"
        (id (graph-context->next-id context))
        (branch (make-execution-fragment
                 :nodes (list (graph-node id :branch (graph-context->scope context) test value))
-                :outputs (list id) :ctrl-outputs (list id))))
+                :outputs (list id) :ctrl-outputs (list id) :explicit-ctrl-outputs t)))
     (change-graph-context context :next-id (+ 1 id)
       :fragment (compose-fragments (graph-context->fragment context) :asldata branch))))
 
@@ -512,6 +531,8 @@ labels each write with its field value from the updated record.</p>"
   :returns (new-context graph-context-p)
   (graph-set-fragment context
     (change-execution-fragment (graph-context->fragment context)
+      :ctrl-outputs (execution-fragment->ctrl-outputs operand)
+      :explicit-ctrl-outputs (execution-fragment->explicit-ctrl-outputs operand)
       :explicit-outputs (execution-fragment->explicit-outputs operand)
       :outputs (execution-fragment->outputs operand))))
 
@@ -536,6 +557,16 @@ labels each write with its field value from the updated record.</p>"
        (context (graph-access :read :local (return-slot-name index) (car values) context))
        (context (change-graph-context context :scope caller)))
     (read-return-slots (cdr values) (+ 1 (nfix index)) scope context)))
+
+(define graph-defer-return ((context graph-context-p))
+  :returns (new-context graph-context-p)
+  (b* (((graph-context c) context)
+       ((unless (consp c.return-values)) (graph-context-fix context)))
+    (change-graph-context context
+      :deferred-order (execution-fragment->outputs c.fragment)
+      :fragment (change-execution-fragment c.fragment
+                  :outputs nil :explicit-outputs t
+                  :ctrl-outputs nil :explicit-ctrl-outputs t))))
 
 (define consume-return ((context graph-context-p))
   :returns (new-context graph-context-p)
@@ -613,16 +644,21 @@ labels each write with its field value from the updated record.</p>"
   (b* ((slots (graph-context->return-values before))
        ((unless (and deferred (consp slots) (eval_result-case result :ev_normal)
                      (val-case value :v_array))) (graph-context-fix after))
+       ;; Restore the ordering predecessors only for sequencing the selected
+       ;; reads. No value flows from a return write to a target write.
+       (prefix (change-execution-fragment (graph-context->fragment before)
+                 :outputs (graph-context->deferred-order before)))
+       (context (change-graph-context before :fragment prefix :deferred-order nil))
        (context (write-call-components
                  (le_destructuring->elts (lexpr->desc target)) (v_array->arr value)
-                 slots (atom (cdr slots)) 0 (graph-context->return-scope before) env before)))
+                 slots (atom (cdr slots)) 0 (graph-context->return-scope before) env context)))
     (change-graph-context context :return-values nil :return-scope nil)))
 
 (define graph-enter-call ((name identifier-p) (context graph-context-p))
   :returns (new-context graph-context-p)
   (let ((id (graph-context->next-id context)))
     (change-graph-context context :next-id (+ 1 id) :scope (graph-call-scope name id)
-                          :exception-slot nil :return-values nil :return-scope nil
+                          :exception-slot nil :return-values nil :return-scope nil :deferred-order nil
                           :arguments nil :parameters nil)))
 
 (defmacro evo_normal-graph (arg)

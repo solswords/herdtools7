@@ -1864,7 +1864,7 @@ be updated since expressions can include function calls."
            (b* (((evoo (expr_result v)) (eval_expr env desc.expr))
                 (graph-bind operand (graph-context->fragment context))
                 ((evoo b) (graph-after result (graph-restore-outputs operand context)
-                            (with-graph-composition :asldata
+                            (with-graph-composition :aslpo
                               (is_val_of_type v.env v.val desc.type)))))
              (if b (evo_normal v) (evo_error "DE_TAF: " desc (list pos))))
            )))
@@ -2159,7 +2159,7 @@ local scope from the environment."
             ((when (zp clk))
              (evo_error "DE_LE: Recursion limit ran out" (identifier-fix name) (list (posn-fix pos))))
             ((evbind sub-res)
-             (graph-after result (if deferred context (consume-return context))
+             (graph-after result (if deferred (graph-defer-return context) (consume-return context))
                (eval_subprogram sub-env name vparams.val vargs.val :clk (1- clk)))))
          (eval_result-case sub-res
            :ev_normal (b* (((func_result subprog-eval) sub-res.res)
@@ -2391,8 +2391,14 @@ list of values @('v') using @('eval_lexpr')."
        :returns (mv (res env_eval_result-p) new-orac)
        :measure (nats-measure clk 0 (lexprlist-count* lx) 0)
        (b* (((when (atom lx)) (evo_normal (env-fix env)))
+            ;; Legacy assignments evaluate each target in turn. Each consumes
+            ;; the RHS, independently of the previous target's write.
+            (graph-bind rhs (graph-context->fragment context))
             ((evoo env1) (eval_lexpr env (car lx) (car v))))
-         (evtailcall (eval_lexpr_list env1 (cdr lx) (cdr v)))))
+         (evtailcall
+          (with-graph-composition :aslpo
+            (graph-before (if (consp (cdr lx)) (graph-use-outputs rhs context) context)
+              (eval_lexpr_list env1 (cdr lx) (cdr v)))))))
 
      (define eval_limit ((env env-p)
                          (x maybe-expr-p)
@@ -2457,7 +2463,7 @@ global) environment."
                 (graph-bind before context))
              (graph-after result (graph-finish-assignment deferred s.lexpr v.val v.env result before context)
               (if olderp
-                 (b* (((evoo new-env) (with-graph-composition :asldata (eval_lexpr v.env s.lexpr v.val))))
+                 (b* (((evoo new-env) (eval_lexpr v.env s.lexpr v.val)))
                    (evo_normal (continuing new-env)))
                (b* ((graph-bind rhs-fragment (graph-context->fragment context))
                     (graph-bind context (graph-set-fragment context (make-execution-fragment)))
@@ -2506,7 +2512,11 @@ global) environment."
                          :otherwise (evo_error "Non-boolean assertion result. ~%This should never hapen if our ASL was type-checked"
                                                s.expr (list pos))))
            :s_for (b* (((evoo (expr_result startr)) (eval_expr env s.start_e))
-                       ((evoo (expr_result endr))   (eval_expr env s.end_e))
+                       (graph-bind initial (graph-context->fragment context))
+                       (graph-bind context (graph-set-fragment context (make-execution-fragment)))
+                       ((evoo (expr_result endr)) (eval_expr env s.end_e))
+                       (graph-bind final-bound (graph-context->fragment context))
+                       (graph-bind context (graph-set-fragment context (make-execution-fragment)))
                        ((evoo limit)                (eval_limit env s.limit))
                        (env (push_scope env))
                        (env (declare_local_identifier env s.index_name startr.val))
@@ -2514,13 +2524,17 @@ global) environment."
                        ;; will do this here so we don't have to wrap them in values
                        ((evob startv) (v_to_int startr.val))
                        ((evob endv)   (v_to_int endr.val)))
-                (with-loop-inputs
-                  (b* ((graph-bind context (graph-access :write :local s.index_name startr.val context))
+                ;; Evaluate each bound once. Only the start initializes the index.
+                (graph-after result (graph-prepend-bounds initial final-bound context)
+                 (with-loop-inputs
+                  (b* ((graph-bind context (graph-use-outputs initial context))
+                       (graph-bind context (graph-access :write :local s.index_name startr.val context))
                        ((evs env2)
                         (with-graph-composition :aslpo
-                          (eval_for env s.index_name limit startv s.dir endv s.body)))
+                          (graph-before (graph-use-outputs final-bound context)
+                            (eval_for env s.index_name limit startv s.dir endv s.body))))
                        (env3 (pop_scope env2)))
-                    (evo_normal (continuing env3)))))
+                    (evo_normal (continuing env3))))))
 
            :s_while (b* (((evoo limit) (eval_limit env s.limit)))
                       (evtailcall (with-loop-inputs (eval_loop env t limit s.test s.body))))
@@ -2679,7 +2693,9 @@ beginning (except for the cases of returns and exceptions/errors)."
                               (stmt-count* body)
                               (+ 1 (for_loop-measure v_start v_end dir)))
        :returns (mv (res stmt_eval_result-p) new-orac)
-       (b* ((graph-bind context (graph-access :read :local index_name (v_int v_start) context))
+       ;; Reuse the ending value at every comparison, including the exit test.
+       (b* ((graph-bind bound (graph-context->fragment context))
+            (graph-bind context (graph-access :read :local index_name (v_int v_start) context))
             (done (for_loop-test v_start v_end dir)))
          (with-choice-graph nil (list :for index_name dir v_end) (v_bool done) t
            (b* (((when done) (evo_normal (continuing env)))
@@ -2688,7 +2704,8 @@ beginning (except for the cases of returns and exceptions/errors)."
                 ((mv v_step env2) (eval_for_step env1 index_name v_start dir))
                 (graph-bind context (graph-for-step index_name v_start v_step context)))
              (evtailcall (with-graph-composition :aslpo
-                           (eval_for env2 index_name limit1 v_step dir v_end body)))))))
+                           (graph-before (graph-use-outputs bound context)
+                             (eval_for env2 index_name limit1 v_step dir v_end body))))))))
 
 
      (define eval_loop ((env env-p)

@@ -575,6 +575,13 @@ def acl_graph(lines):
         else:
             raise ValueError(f"unexpected ACL2 record: {line}")
     g.validate()
+    # Check ACL2 before projection, even when Herd has the same spurious edge.
+    for a, relation, b in g.edges:
+        if relation != "po" and g.nodes[a][0] == "W":
+            raise ValueError(f"ACL2 write sources {a} -{relation}-> {b}")
+        direction, function = g.nodes[b][:2]
+        if relation == "data" and direction == "R" and function != "@memory":
+            raise ValueError(f"ACL2 data edge into fixed read {a} -> {b}")
     return g
 
 

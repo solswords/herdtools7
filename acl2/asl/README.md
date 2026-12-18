@@ -118,6 +118,16 @@ but only the selected read remains a control source once the guard controls
 that read. Calls explicitly select return reads for both sets, using
 `explicit-outputs` and `explicit-ctrl-outputs`.
 
+Statement fragments can export writes to sequence later events in program
+order. In a destructuring assignment that defers reading function results,
+`deferred-order` holds these predecessors until the assignment reads the
+selected slots. The pending call has empty data and control outputs.
+The comparison harness checks raw ACL2 graphs for data or control edges
+from writes and data edges into fixed storage reads. Memory reads can
+receive data edges from the expressions computing their addresses.
+A checked conversion orders the operand before the type check and retains
+the operand’s data and control outputs on success.
+
 Local scopes have the form `(function-name call-id)`. Direct evaluation outside
 a subprogram uses `:entry`. Calls and events share a monotonically increasing
 supply, and returning or throwing restores the caller's scope. The numerical
@@ -288,8 +298,12 @@ A statement conditional records a `:branch` node after a successful guard.
 The node carries the guard expression, its Boolean value, and the current scope.
 Guard outputs supply data edges to the decision. The decision control-orders
 the inputs of the selected arm. Expression conditionals and short-circuit
-operators do the same when an arm requires a call. With two simple arms,
-Herd’s ternary path uses the guard directly. Both the decision (or guard)
+operators do the same when `graph-simple-expr` finds a call in either
+arm, even if that arm is skipped. For a short-circuit operator only the right operand needs this
+check. With simple arms, the guard’s control outputs supply the edges
+directly. For example, when `b` is true, `if b then x else y` gives
+`R(b) -ctrl-> R(x)`. A call in the guard alone leaves this rule unchanged.
+An event-free arm receives no control edge. Both the decision (or guard)
 and the selected expression can contribute to the result’s data dependencies.
 A call explicitly selects its return-slot reads as outputs. If the selected
 arm carries that explicit selection through a negation, a sum, or a nested
@@ -298,9 +312,14 @@ conditional, the enclosing conditional uses the arm’s outputs as well.
 Each evaluated loop test emits a branch event, including the terminating test.
 For `while`, the event records whether to iterate. For `repeat`, it records
 the negated until condition. A return or throw from the first repeat body can
-therefore finish the loop before any decision occurs. For `for`, an index
-read feeds the decision about whether the range is exhausted. The event
-identifies the index, direction and end bound. Continuing iterations read
+therefore finish the loop before any decision occurs.
+
+In a `for` loop the starting bound supplies the initial index write.
+Each test consumes the current index read and the original ending
+bound, which is evaluated only once. This includes the test that exits
+the loop. The execution limit precedes the loop in program order and
+supplies no data to the body or tests. The event identifies the index,
+direction and end bound. Continuing iterations read
 and write the index again to perform the step.
 
 Each decision control-orders the causal inputs of its continuation, including

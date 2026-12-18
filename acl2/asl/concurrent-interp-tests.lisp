@@ -157,6 +157,9 @@
         (context (initial-graph-context))
         ((mv call-result orac called) (eval_expr-graph env rhs :clk 5))
         ((execution-fragment call-graph) (graph-context->fragment called))
+        ((mv pending orac saved)
+         (eval_expr-graph env rhs :clk 5 :context (change-graph-context context :defer-reads t)))
+        ((execution-fragment pending-graph) (graph-context->fragment saved))
         ((mv direct orac produced) (eval_subprogram-graph env "pair" nil nil :clk 5))
         ((mv res orac context) (eval_stmt-graph env assign :clk 5))
         ((execution-fragment g) (graph-context->fragment context)))
@@ -169,6 +172,12 @@
               call-graph.explicit-ctrl-outputs
               (equal call-graph.outputs '(3 4))
               (equal call-graph.ctrl-outputs '(3 4))
+              (equal pending call-result)
+              (not pending-graph.outputs)
+              (not pending-graph.ctrl-outputs)
+              (equal (graph-context->deferred-order saved) '(2))
+              (not (graph-context->deferred-order context))
+              (member-equal '(2 :aslpo 3) g.edges)
               (equal (graph-context->return-values produced) (list (v_int 2) (v_int 5)))
               (eval_result-case res :ev_normal)
               (equal g.nodes
@@ -220,6 +229,30 @@
 (assert-event (run-graph-test-selected-arm t))
 (assert-event (run-graph-test-selected-arm nil))
 
+(local
+ (define graph-test-checked-conversion (orac)
+   (b* ((pos *dummy-position*)
+        (env (declare_local_identifier (graph-test-env :dev) "lo" (v_int 6)))
+        (env (declare_local_identifier env "hi" (v_int 8)))
+        (bounds (constraint_range (expr (e_var "lo") pos) (expr (e_var "hi") pos)))
+        (type (ty (t_int (wellconstrained (list bounds) (precision_full))) pos))
+        (cast (expr (e_atc (expr (e_var "a") pos) type) pos))
+        (context (initial-graph-context))
+        ((mv res orac context) (eval_expr-graph env cast :clk 5))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case res :ev_normal)
+              (equal g.outputs '(0))
+              (equal g.ctrl-outputs '(0))
+              (acl2::set-equiv g.edges '((0 :aslpo 1) (0 :aslpo 2))))
+         orac))))
+
+(local
+ (define run-graph-test-checked-conversion ()
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-checked-conversion orac) ok))))
+
+(assert-event (run-graph-test-checked-conversion))
+
 ;; A singleton range tests the index twice, on either side of the step.
 (local
  (define graph-test-for-order (orac)
@@ -249,8 +282,8 @@
                            (list 10 :branch :entry '(:for "i" :down 0) (v_bool t))))
               (acl2::set-equiv
                g.edges
-               (append (graph-cross-edges '(0 1 2) :asldata (take 2 (nthcdr 3 g.nodes)))
-                       (graph-cross-edges '(0 1 2) :aslpo (nthcdr 5 g.nodes))
+               (append '((0 :asldata 3) (1 :asldata 5) (1 :asldata 10))
+                       (graph-cross-edges '(2) :aslpo (nthcdr 3 g.nodes))
                        (graph-cross-edges '(3) :aslpo (nthcdr 4 g.nodes))
                        '((4 :asldata 5) (5 :aslctrl 6) (5 :aslctrl 7) (5 :aslpo 8)
                          (5 :aslctrl 9) (5 :aslpo 10) (6 :aslpo 7) (6 :aslpo 8)
@@ -286,10 +319,10 @@
                                    (list 3 :branch :entry guard (v_bool nil))))))
               (acl2::set-equiv g.edges
                                (if whilep
-                                   '((0 :asldata 1) (0 :aslpo 2) (0 :aslpo 3) (0 :aslpo 4)
+                                   '((0 :aslpo 1) (0 :aslpo 2) (0 :aslpo 3) (0 :aslpo 4)
                                      (0 :aslpo 5) (1 :asldata 2) (2 :aslctrl 3) (2 :aslctrl 4)
                                      (2 :aslpo 5) (3 :aslpo 4) (3 :aslpo 5) (4 :asldata 5))
-                                 '((0 :asldata 1) (0 :asldata 2) (0 :aslpo 3)
+                                 '((0 :aslpo 1) (0 :aslpo 2) (0 :aslpo 3)
                                    (1 :aslpo 2) (1 :aslpo 3) (2 :asldata 3))))
               (equal g.outputs (if whilep '(5) '(3))))
          orac))))
@@ -341,10 +374,10 @@
                                (cons (list read-id :asldata write-id)
                                      (case kind
                                        (:if '((0 :asldata 1) (1 :aslctrl 2) (1 :aslpo 3)))
-                                       (:while '((0 :asldata 1) (0 :aslpo 2) (0 :aslpo 3)
+                                       (:while '((0 :aslpo 1) (0 :aslpo 2) (0 :aslpo 3)
                                                  (0 :aslpo 4) (1 :asldata 2) (2 :aslctrl 3)
                                                  (2 :aslpo 4)))
-                                       (otherwise '((0 :asldata 1) (0 :aslpo 2))))))
+                                       (otherwise '((0 :aslpo 1) (0 :aslpo 2))))))
               (equal g.outputs (list write-id)))
          orac))))
 
@@ -614,9 +647,9 @@
 
 ;; Index, RHS and old array are independent inputs to the write.
 (local
- (define graph-test-indexed-storage (orac)
+ (define graph-test-indexed-storage ((revision asl1-revision-p) orac)
    (b* ((pos *dummy-position*)
-        (env (graph-test-env :dev))
+        (env (graph-test-env revision))
         (env (declare_global env "array" (v_array (list (v_int 2)))))
         (env (declare_global env "index" (v_int 0)))
         (target (lexpr (le_setarray (lexpr (le_var "array") pos)
@@ -628,18 +661,49 @@
         ((execution-fragment g) (graph-context->fragment context)))
      (mv (and (equal sequential result)
               (equal g.nodes
-                     (list (graph-node 1 :read :global "index" (v_int 0))
+                     (if (eq revision :eac2)
+                         (list (graph-node 0 :read :global "a" (v_int 7))
+                               (graph-node 1 :read :global "array" (v_array (list (v_int 2))))
+                               (graph-node 2 :read :global "index" (v_int 0))
+                               (graph-node 3 :write :global "array" (v_array (list (v_int 7)))))
+                       (list (graph-node 1 :read :global "index" (v_int 0))
                            (graph-node 0 :read :global "a" (v_int 7))
                            (graph-node 2 :read :global "array" (v_array (list (v_int 2))))
-                           (graph-node 3 :write :global "array" (v_array (list (v_int 7))))))
+                           (graph-node 3 :write :global "array" (v_array (list (v_int 7)))))))
               (acl2::set-equiv g.edges '((1 :asldata 3) (0 :asldata 3) (2 :asldata 3)))
               (equal g.outputs '(3)))
          orac))))
 
-(local (define run-graph-test-indexed-storage ()
+(local (define run-graph-test-indexed-storage ((revision asl1-revision-p))
          (with-local-stobj orac
-           (mv-let (ok orac) (graph-test-indexed-storage orac) ok))))
-(assert-event (run-graph-test-indexed-storage))
+           (mv-let (ok orac) (graph-test-indexed-storage revision orac) ok))))
+(assert-event (run-graph-test-indexed-storage :dev))
+(assert-event (run-graph-test-indexed-storage :eac2))
+
+;; In EAC2 the second target is evaluated after the first write, but both
+;; writes consume the original tuple. The first write supplies only order.
+(local
+ (define graph-test-legacy-destructuring (orac)
+   (b* ((pos *dummy-position*)
+        (env (declare_local_identifier (graph-test-env :eac2) "x" (v_int 0)))
+        (env (declare_local_identifier env "y" (v_int 0)))
+        (env (declare_local_identifier env "pair" (v_array (list (v_int 1) (v_int 2)))))
+        (targets (list (lexpr (le_var "x") pos) (lexpr (le_var "y") pos)))
+        (stmt (stmt (s_assign (lexpr (le_destructuring targets) pos)
+                              (expr (e_var "pair") pos)) pos))
+        (context (initial-graph-context))
+        ((mv result orac context) (eval_stmt-graph env stmt :clk 10))
+        ((execution-fragment g) (graph-context->fragment context)))
+     (mv (and (eval_result-case result :ev_normal)
+              (acl2::set-equiv g.edges '((0 :asldata 1) (0 :asldata 2) (1 :aslpo 2))))
+         orac))))
+
+(local
+ (define run-graph-test-legacy-destructuring ()
+   (with-local-stobj orac
+     (mv-let (ok orac) (graph-test-legacy-destructuring orac) ok))))
+
+(assert-event (run-graph-test-legacy-destructuring))
 
 ;; Prepare both indices before overwriting i. A discard still occupies
 ;; a target position. Only the matching selector supplies each array write.
